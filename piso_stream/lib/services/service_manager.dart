@@ -4,6 +4,9 @@ import '../app_settings.dart';
 import 'battery_monitor_service.dart';
 import 'charging_service.dart';
 import 'controller_communication_service.dart';
+import 'deep_freeze_reset_service.dart';
+import 'device_lock_service.dart';
+import 'device_state_sync_service.dart';
 import 'remote_command_service.dart';
 import 'session_service.dart';
 import 'socket_service.dart';
@@ -43,16 +46,15 @@ class PisoStreamServiceManager {
     await ChargingService.instance.start();
     await BatteryMonitorService.instance.start();
     await SessionService.instance.start();
+    await ControllerCommunicationService.instance.start();
+    await ControllerCommunicationService.instance.applySettings();
 
     if (AppSettings.isStandaloneModeValue(setupMode)) {
       SocketService.disconnectShared();
       await RemoteCommandService.instance.stop();
-      await ControllerCommunicationService.instance.start();
-      await ControllerCommunicationService.instance.applySettings();
       return;
     }
 
-    await ControllerCommunicationService.instance.stop();
     await RemoteCommandService.instance.start();
   }
 
@@ -74,6 +76,9 @@ class PisoStreamServiceManager {
     await BatteryMonitorService.instance.stop();
     await ChargingService.instance.stop();
     await ControllerCommunicationService.instance.stop();
+    await DeepFreezeResetService.instance.stop();
+    await DeviceLockService.instance.stop();
+    await DeviceStateSyncService.instance.stop();
     await SessionService.instance.stop();
     await RemoteCommandService.instance.stop();
     SocketService.disconnectShared();

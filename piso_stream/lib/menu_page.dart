@@ -12,11 +12,10 @@ import 'customer_auth_page.dart';
 import 'main.dart';
 import 'media_wallpaper_background.dart';
 import 'services/api_service.dart';
-import 'services/standalone_mqtt_service.dart';
-import 'services/ble_charger_service.dart';
+import 'services/controller_communication_service.dart';
 import 'services/customer_account_service.dart';
 import 'services/device_identity_service.dart';
-import 'services/shelly_charger_service.dart';
+import 'services/device_state_sync_service.dart';
 import 'theme_provider.dart';
 
 class MenuPage extends StatefulWidget {
@@ -53,7 +52,6 @@ class _MenuPageState extends State<MenuPage> {
 
   Duration _remainingTime = Duration.zero;
   Timer? _timer;
-  Timer? _deviceStateTimer;
   List<_WhitelistApp> _whitelistedApps = const <_WhitelistApp>[];
   String? _currentCustomerUsername;
   String? _currentCustomerRole;
@@ -117,7 +115,7 @@ class _MenuPageState extends State<MenuPage> {
   void dispose() {
     WidgetsBinding.instance.removeObserver(_lifecycleObserver);
     _timer?.cancel();
-    _deviceStateTimer?.cancel();
+    unawaited(DeviceStateSyncService.instance.stop());
     unawaited(_cancelSessionMonitoring());
     unawaited(_cancelSessionWarningNotification());
     super.dispose();
@@ -162,90 +160,40 @@ class _MenuPageState extends State<MenuPage> {
       );
     }
     if (_isStandaloneMode) {
-      _deviceStateTimer?.cancel();
+      unawaited(DeviceStateSyncService.instance.stop());
     } else {
       _deviceId = await DeviceIdentityService.getOrCreateDeviceId();
-      await _syncDeviceState();
     }
     if (!widget.isOpenTime) {
       await _scheduleSessionMonitoring();
     }
-    _deviceStateTimer?.cancel();
     if (!_isStandaloneMode) {
-      _deviceStateTimer = Timer.periodic(const Duration(seconds: 5), (_) {
-        _syncDeviceState();
-      });
+      DeviceStateSyncService.instance.start(
+        interval: const Duration(seconds: 5),
+        snapshotProvider: _buildDeviceStateSnapshot,
+      );
+      await DeviceStateSyncService.instance.syncNow();
     }
   }
 
-  Future<void> _syncDeviceState() async {
+  Future<DeviceStateSnapshot?> _buildDeviceStateSnapshot() async {
     if (_isStandaloneMode) {
-      return;
+      return null;
     }
 
     final deviceId = _deviceId;
     if (deviceId == null || deviceId.isEmpty) {
-      return;
+      return null;
     }
 
     _refreshRemainingTimeFromClock();
 
-    int? batteryLevel;
-    try {
-      final result = await _channel.invokeMapMethod<String, dynamic>(
-        'getSystemStatus',
-      );
-      batteryLevel = (result?['batteryLevel'] as num?)?.toInt();
-    } on PlatformException {
-      batteryLevel = null;
-    }
-
-    final prefs = await SharedPreferences.getInstance();
-    final chargerStartPercent =
-        prefs.getInt(AppSettings.chargerStartPercentKey) ?? 20;
-    final chargerStopPercent =
-        prefs.getInt(AppSettings.chargerStopPercentKey) ?? 80;
-    final chargerControlMode =
-        prefs.getString(AppSettings.chargerControlModeKey) ??
-        AppSettings.chargerControlModeBle;
-    final chargingControlEnabled =
-        prefs.getBool(AppSettings.chargingControlEnabledKey) ?? true;
-    if (batteryLevel != null && chargingControlEnabled) {
-      if (chargerControlMode == AppSettings.chargerControlModeShelly) {
-        await ShellyChargerService.instance.syncChargingDecision(
-          batteryLevel: batteryLevel,
-          startBelowPercent: chargerStartPercent,
-          stopAtPercent: chargerStopPercent,
-          onUrl: prefs.getString(AppSettings.shellyChargeOnUrlKey) ?? '',
-          offUrl: prefs.getString(AppSettings.shellyChargeOffUrlKey) ?? '',
-          useToggle: prefs.getBool(AppSettings.shellyUseToggleKey) ?? false,
-          toggleUrl:
-              prefs.getString(AppSettings.shellyToggleUrlKey) ??
-              AppSettings.defaultShellyToggleUrl,
-          useAuth: prefs.getBool(AppSettings.shellyUseAuthKey) ?? false,
-          username: prefs.getString(AppSettings.shellyUsernameKey) ?? '',
-          password: prefs.getString(AppSettings.shellyPasswordKey) ?? '',
-        );
-      } else {
-        await BleChargerService.instance.syncChargingDecision(
-          batteryLevel: batteryLevel,
-          startBelowPercent: chargerStartPercent,
-          stopAtPercent: chargerStopPercent,
-          relayPin: _chargerRelayPin ?? 26,
-          launcherDeviceId: deviceId,
-          launcherDeviceName: widget.deviceName,
-        );
-      }
-    }
-
-    await ApiService.updateDeviceState(
+    return DeviceStateSnapshot(
       deviceId: deviceId,
-      status: 'online',
       remainingSeconds: widget.isOpenTime ? 0 : _visibleRemainingTime.inSeconds,
       isSessionActive: true,
       username: _currentCustomerUsername,
       role: _currentCustomerRole,
-      batteryLevel: batteryLevel,
       chargerRelayPin: _chargerRelayPin,
     );
   }
@@ -369,7 +317,7 @@ class _MenuPageState extends State<MenuPage> {
       if (currentRemainingSecond != _lastSyncedRemainingSecond &&
           currentRemainingSecond % 5 == 0) {
         _lastSyncedRemainingSecond = currentRemainingSecond;
-        _syncDeviceState();
+        unawaited(DeviceStateSyncService.instance.syncNow());
       }
     });
   }
@@ -834,8 +782,8 @@ class _MenuPageState extends State<MenuPage> {
       if (_isStandaloneMode) {
         final launcherDeviceId =
             await DeviceIdentityService.getOrCreateDeviceId();
-        final controller = StandaloneMqttService.instance;
-        final connected = await controller.connectBySavedHost();
+        final controller = ControllerCommunicationService.instance;
+        final connected = await controller.connect();
 
         if (!mounted) {
           return;

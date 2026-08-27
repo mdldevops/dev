@@ -13,13 +13,13 @@ import 'standalone_sales_page.dart';
 import 'services/admin_pin_service.dart';
 import 'services/audio_service.dart';
 import 'services/ble_charger_service.dart';
+import 'services/charging_service.dart';
+import 'services/controller_communication_service.dart';
 import 'services/controller_endpoint.dart';
 import 'services/device_identity_service.dart';
 import 'services/local_db_service.dart';
 import 'services/shelly_charger_service.dart';
 import 'services/service_manager.dart';
-import 'services/socket_service.dart';
-import 'services/standalone_mqtt_service.dart';
 import 'services/update_service.dart';
 import 'theme_provider.dart';
 
@@ -488,9 +488,8 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
       });
     });
 
-    _coinControllerMessageSubscription = StandaloneMqttService.instance
-        .messages
-        .listen((message) {
+    _coinControllerMessageSubscription =
+        ControllerCommunicationService.instance.messages.listen((message) {
           if (!mounted) {
             return;
           }
@@ -693,9 +692,6 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
       _businessNameController.text.trim(),
     );
     await prefs.setString(AppSettings.setupModeKey, _setupMode);
-    if (_isStandaloneMode) {
-      SocketService.disconnectShared();
-    }
     final socketHost = _controllerSocketHostController.text.trim().isEmpty
         ? AppSettings.defaultStandaloneControllerIp
         : _controllerSocketHostController.text.trim();
@@ -868,6 +864,7 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
     }
 
     bool chargingSaved = false;
+    await ChargingService.instance.applySettings();
     if (!_chargingControlEnabled) {
       BleChargerService.instance.resetChargingDecisionCache();
       ShellyChargerService.instance.resetChargingDecisionCache();
@@ -1092,15 +1089,17 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
         host: host,
         port: port,
       );
-      final connected = await StandaloneMqttService.instance.connectByEndpoint(
-        endpoint,
-      );
+      final connected =
+          await ControllerCommunicationService.instance.checkEndpoint(endpoint);
       if (!mounted) {
         return;
       }
-      final savedAddress = StandaloneMqttService.instance.connectedHost ?? host;
-      final resolvedAddress = StandaloneMqttService.instance.resolvedHost;
-      final connectedPort = StandaloneMqttService.instance.connectedPort ?? port;
+      final savedAddress =
+          ControllerCommunicationService.instance.connectedHost ?? host;
+      final resolvedAddress =
+          ControllerCommunicationService.instance.resolvedHost;
+      final connectedPort =
+          ControllerCommunicationService.instance.connectedPort ?? port;
       setState(() {
         _coinControllerStatus = connected
             ? resolvedAddress == null || resolvedAddress == savedAddress
@@ -2197,10 +2196,13 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                           ),
                           ListTile(
                             leading: Icon(
-                              StandaloneMqttService.instance.isConnected
+                              ControllerCommunicationService.instance.isConnected
                                   ? Icons.check_circle
                                   : Icons.error_outline,
-                              color: StandaloneMqttService.instance.isConnected
+                              color:
+                                  ControllerCommunicationService
+                                      .instance
+                                      .isConnected
                                   ? Colors.greenAccent
                                   : Colors.orangeAccent,
                             ),

@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'controller_communication_service.dart';
-import 'standalone_mqtt_service.dart';
 
 class SessionService {
   SessionService._();
@@ -71,7 +70,7 @@ class SessionService {
     if (id == null || id.isEmpty || name == null) {
       return;
     }
-    await StandaloneMqttService.instance.ping(
+    await ControllerCommunicationService.instance.ping(
       launcherDeviceId: id,
       launcherDeviceName: name,
     );

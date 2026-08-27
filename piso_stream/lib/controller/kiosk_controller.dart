@@ -3,9 +3,10 @@ import 'dart:async';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../app_settings.dart';
-import 'package:piso_stream/services/standalone_mqtt_service.dart';
+import 'package:piso_stream/services/controller_communication_service.dart';
 import 'package:piso_stream/services/local_db_service.dart';
 import 'package:piso_stream/services/api_service.dart';
+import 'package:piso_stream/services/session_service.dart';
 import 'package:piso_stream/services/socket_service.dart';
 
 class KioskController {
@@ -14,7 +15,7 @@ class KioskController {
   final bool sessionAlreadyStarted;
 
   late SocketService socket;
-  StreamSubscription<MqttCoinEvent>? _standaloneCoinSubscription;
+  StreamSubscription<dynamic>? _standaloneCoinSubscription;
 
   int total = 0;
   int minutes = 0;
@@ -25,7 +26,6 @@ class KioskController {
   bool _isStandaloneMode = false;
   bool _backgroundServicesEnabled = true;
   Timer? _sessionStatePoller;
-  Timer? _standaloneHeartbeatTimer;
   bool _isSyncingSessionState = false;
   String? _lastStandaloneCoinEventId;
 
@@ -255,7 +255,7 @@ class KioskController {
   Future<void> _initializeStandalone() async {
     print("Initializing standalone direct-controller kiosk...");
 
-    final controller = StandaloneMqttService.instance;
+    final controller = ControllerCommunicationService.instance;
     _standaloneCoinSubscription?.cancel();
     _standaloneCoinSubscription = controller.coinEvents.listen((event) async {
       if (event.activeLauncherDeviceId != deviceId) {
@@ -294,7 +294,7 @@ class KioskController {
       );
     });
 
-    final connected = await controller.connectBySavedHost();
+    final connected = await controller.connect();
     if (!connected) {
       isConnected = false;
       initialized = false;
@@ -351,9 +351,8 @@ class KioskController {
 
   Future<void> endSession() async {
     if (_isStandaloneMode) {
-      _standaloneHeartbeatTimer?.cancel();
-      _standaloneHeartbeatTimer = null;
-      await StandaloneMqttService.instance.closeSession(
+      await SessionService.instance.stopControllerHeartbeat();
+      await ControllerCommunicationService.instance.closeSession(
         launcherDeviceId: deviceId,
         launcherDeviceName: deviceName,
       );
@@ -379,10 +378,9 @@ class KioskController {
 
   void dispose() {
     if (_isStandaloneMode) {
-      _standaloneHeartbeatTimer?.cancel();
-      _standaloneHeartbeatTimer = null;
+      unawaited(SessionService.instance.stopControllerHeartbeat());
       unawaited(
-        StandaloneMqttService.instance.closeSession(
+        ControllerCommunicationService.instance.closeSession(
           launcherDeviceId: deviceId,
           launcherDeviceName: deviceName,
         ),
@@ -404,26 +402,11 @@ class KioskController {
   }
 
   void _startStandaloneHeartbeat() {
-    _standaloneHeartbeatTimer?.cancel();
     unawaited(
-      StandaloneMqttService.instance.ping(
+      SessionService.instance.startControllerHeartbeat(
         launcherDeviceId: deviceId,
         launcherDeviceName: deviceName,
       ),
-    );
-    _standaloneHeartbeatTimer = Timer.periodic(
-      const Duration(seconds: 12),
-      (_) {
-        if (!_isStandaloneMode || !isActive) {
-          return;
-        }
-        unawaited(
-          StandaloneMqttService.instance.ping(
-            launcherDeviceId: deviceId,
-            launcherDeviceName: deviceName,
-          ),
-        );
-      },
     );
   }
 }

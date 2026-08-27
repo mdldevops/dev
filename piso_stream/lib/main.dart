@@ -13,12 +13,13 @@ import 'customer_auth_page.dart';
 import 'device_status_bar.dart';
 import 'media_wallpaper_background.dart';
 import 'services/customer_account_service.dart';
+import 'services/controller_communication_service.dart';
+import 'services/deep_freeze_reset_service.dart';
 import 'services/device_identity_service.dart';
-import 'services/ble_charger_service.dart';
-import 'services/shelly_charger_service.dart';
+import 'services/device_lock_service.dart';
+import 'services/device_state_sync_service.dart';
+import 'services/remote_command_service.dart';
 import 'services/service_manager.dart';
-import 'services/standalone_mqtt_service.dart';
-import 'services/socket_service.dart';
 import 'services/api_service.dart';
 import 'theme_provider.dart';
 
@@ -44,45 +45,19 @@ class MyApp extends StatefulWidget {
 
 class _MyAppState extends State<MyApp> {
   bool _isBroadcastDialogVisible = false;
-  SocketService? _sharedSocket;
 
   @override
   void initState() {
     super.initState();
-    _initializeServices();
+    RemoteCommandService.instance.addBroadcastListener(_showBroadcastPopup);
+    unawaited(PisoStreamServiceManager.instance.start());
   }
 
   @override
   void dispose() {
-    _sharedSocket?.removeBroadcastListener(_showBroadcastPopup);
+    RemoteCommandService.instance.removeBroadcastListener(_showBroadcastPopup);
     unawaited(PisoStreamServiceManager.instance.stop());
     super.dispose();
-  }
-
-  Future<void> _initializeServices() async {
-    await PisoStreamServiceManager.instance.start();
-    final prefs = await SharedPreferences.getInstance();
-    final setupMode = prefs.getString(AppSettings.setupModeKey);
-    if (AppSettings.isStandaloneModeValue(setupMode)) {
-      _sharedSocket?.removeBroadcastListener(_showBroadcastPopup);
-      _sharedSocket?.disconnect();
-      _sharedSocket = null;
-      SocketService.disconnectShared();
-      return;
-    }
-
-    await _initializeSharedSocket();
-  }
-
-  Future<void> _initializeSharedSocket() async {
-    final deviceId = await DeviceIdentityService.getOrCreateDeviceId();
-    final sharedSocket = SocketService(
-      url: ApiService.socketUrl,
-      deviceId: deviceId,
-    );
-    sharedSocket.addBroadcastListener(_showBroadcastPopup);
-    sharedSocket.connect();
-    _sharedSocket = sharedSocket;
   }
 
   Future<void> _showBroadcastPopup(String message) async {
@@ -164,10 +139,7 @@ class _ArcadeLaunchPageState extends State<ArcadeLaunchPage>
   String _deviceLockMessage = 'Device is locked.';
   int? _chargerRelayPin;
   PageRoute<dynamic>? _route;
-  Timer? _resetTimer;
   Timer? _customerIdleTimer;
-  Timer? _deviceLockTimer;
-  Timer? _deviceStateTimer;
   String? _deviceId;
   bool _isStartingCoinSession = false;
   bool _backgroundServicesEnabled = true;
@@ -203,10 +175,10 @@ class _ArcadeLaunchPageState extends State<ArcadeLaunchPage>
       routeObserver.unsubscribe(this);
     }
     WidgetsBinding.instance.removeObserver(this);
-    _resetTimer?.cancel();
     _customerIdleTimer?.cancel();
-    _deviceLockTimer?.cancel();
-    _deviceStateTimer?.cancel();
+    unawaited(DeepFreezeResetService.instance.stop());
+    unawaited(DeviceLockService.instance.stop());
+    unawaited(DeviceStateSyncService.instance.stop());
     super.dispose();
   }
 
@@ -218,7 +190,7 @@ class _ArcadeLaunchPageState extends State<ArcadeLaunchPage>
 
   @override
   void didPushNext() {
-    _deviceStateTimer?.cancel();
+    unawaited(DeviceStateSyncService.instance.stop());
   }
 
   @override
@@ -292,7 +264,7 @@ class _ArcadeLaunchPageState extends State<ArcadeLaunchPage>
         prefs.getString(AppSettings.setupModeKey) ??
         AppSettings.setupModeServer;
     if (AppSettings.isStandaloneModeValue(setupMode)) {
-      SocketService.disconnectShared();
+      unawaited(RemoteCommandService.instance.stop());
     }
     final gracePeriodLabel =
         prefs.getString(AppSettings.gracePeriodKey) ??
@@ -416,13 +388,13 @@ class _ArcadeLaunchPageState extends State<ArcadeLaunchPage>
     );
     await _startCustomerIdleTimer();
     if (!_backgroundServicesEnabled) {
-      _deviceStateTimer?.cancel();
-      _deviceLockTimer?.cancel();
+      unawaited(DeviceStateSyncService.instance.stop());
+      unawaited(DeviceLockService.instance.stop());
       return;
     }
     if (_isStandaloneMode) {
-      _deviceStateTimer?.cancel();
-      _deviceLockTimer?.cancel();
+      unawaited(DeviceStateSyncService.instance.stop());
+      unawaited(DeviceLockService.instance.stop());
       setState(() {
         _isDeviceLocked = false;
         _deviceLockMessage = 'Device is ready.';
@@ -430,23 +402,21 @@ class _ArcadeLaunchPageState extends State<ArcadeLaunchPage>
       return;
     }
 
-    await _refreshDeviceLockStatus();
     _startDeviceLockWatcher();
     _initializeDeviceStateSync();
   }
 
   Future<void> _initializeDeviceStateSync() async {
     if (_isStandaloneMode || !_backgroundServicesEnabled) {
-      _deviceStateTimer?.cancel();
+      unawaited(DeviceStateSyncService.instance.stop());
       return;
     }
 
     _deviceId ??= await DeviceIdentityService.getOrCreateDeviceId();
-    await _syncDeviceState();
-    _deviceStateTimer?.cancel();
-    _deviceStateTimer = Timer.periodic(const Duration(seconds: 30), (_) {
-      _syncDeviceState();
-    });
+    DeviceStateSyncService.instance.start(
+      interval: const Duration(seconds: 30),
+      snapshotProvider: _buildDeviceStateSnapshot,
+    );
   }
 
   void _restoreMenuPageIfSessionIsActive({
@@ -482,8 +452,8 @@ class _ArcadeLaunchPageState extends State<ArcadeLaunchPage>
 
     _isRestoringMenuPage = true;
     _customerIdleTimer?.cancel();
-    _deviceLockTimer?.cancel();
-    _deviceStateTimer?.cancel();
+    unawaited(DeviceLockService.instance.stop());
+    unawaited(DeviceStateSyncService.instance.stop());
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) {
         _isRestoringMenuPage = false;
@@ -517,25 +487,14 @@ class _ArcadeLaunchPageState extends State<ArcadeLaunchPage>
     await prefs.remove(AppSettings.returnToMenuSessionExpiresAtKey);
   }
 
-  Future<int?> _getBatteryLevel() async {
-    try {
-      final result = await _platformChannel.invokeMapMethod<String, dynamic>(
-        'getSystemStatus',
-      );
-      return (result?['batteryLevel'] as num?)?.toInt();
-    } on PlatformException {
-      return null;
-    }
-  }
-
-  Future<void> _syncDeviceState() async {
+  Future<DeviceStateSnapshot?> _buildDeviceStateSnapshot() async {
     if (_isStandaloneMode || !_backgroundServicesEnabled) {
-      return;
+      return null;
     }
 
     final deviceId = _deviceId;
     if (deviceId == null || deviceId.isEmpty) {
-      return;
+      return null;
     }
 
     final prefs = await SharedPreferences.getInstance();
@@ -550,179 +509,49 @@ class _ArcadeLaunchPageState extends State<ArcadeLaunchPage>
     final remainingSeconds = isActiveCustomerSession
         ? expiresAt!.difference(DateTime.now()).inSeconds.clamp(0, 864000)
         : 0;
-    final batteryLevel = await _getBatteryLevel();
-    final chargerStartPercent =
-        prefs.getInt(AppSettings.chargerStartPercentKey) ?? 20;
-    final chargerStopPercent =
-        prefs.getInt(AppSettings.chargerStopPercentKey) ?? 80;
-    final chargerControlMode =
-        prefs.getString(AppSettings.chargerControlModeKey) ??
-        AppSettings.chargerControlModeBle;
-    final chargingControlEnabled =
-        prefs.getBool(AppSettings.chargingControlEnabledKey) ?? true;
-    if (batteryLevel != null && chargingControlEnabled) {
-      if (chargerControlMode == AppSettings.chargerControlModeShelly) {
-        await ShellyChargerService.instance.syncChargingDecision(
-          batteryLevel: batteryLevel,
-          startBelowPercent: chargerStartPercent,
-          stopAtPercent: chargerStopPercent,
-          onUrl: prefs.getString(AppSettings.shellyChargeOnUrlKey) ?? '',
-          offUrl: prefs.getString(AppSettings.shellyChargeOffUrlKey) ?? '',
-          useToggle: prefs.getBool(AppSettings.shellyUseToggleKey) ?? false,
-          toggleUrl:
-              prefs.getString(AppSettings.shellyToggleUrlKey) ??
-              AppSettings.defaultShellyToggleUrl,
-          useAuth: prefs.getBool(AppSettings.shellyUseAuthKey) ?? false,
-          username: prefs.getString(AppSettings.shellyUsernameKey) ?? '',
-          password: prefs.getString(AppSettings.shellyPasswordKey) ?? '',
-        );
-      } else {
-        await BleChargerService.instance.syncChargingDecision(
-          batteryLevel: batteryLevel,
-          startBelowPercent: chargerStartPercent,
-          stopAtPercent: chargerStopPercent,
-          relayPin: _chargerRelayPin ?? 26,
-          launcherDeviceId: deviceId,
-          launcherDeviceName: _deviceName,
-        );
-      }
-    }
-    await ApiService.updateDeviceState(
+    return DeviceStateSnapshot(
       deviceId: deviceId,
-      status: 'online',
       remainingSeconds: remainingSeconds,
       isSessionActive: isActiveCustomerSession,
       username: _currentCustomerUsername,
       role: _currentCustomerRole,
-      batteryLevel: batteryLevel,
       chargerRelayPin: _chargerRelayPin,
     );
   }
 
   void _startDeviceLockWatcher() {
-    if (!_backgroundServicesEnabled) {
-      _deviceLockTimer?.cancel();
-      return;
-    }
-    _deviceLockTimer?.cancel();
-    _deviceLockTimer = Timer.periodic(const Duration(seconds: 5), (_) {
-      _refreshDeviceLockStatus();
-    });
-  }
-
-  Future<void> _refreshDeviceLockStatus() async {
     if (_isStandaloneMode || !_backgroundServicesEnabled) {
+      unawaited(DeviceLockService.instance.stop());
       return;
     }
-
-    final deviceId = await DeviceIdentityService.getOrCreateDeviceId();
-    final status = await ApiService.getDeviceStatus(deviceId);
-    if (!mounted || status == null) {
-      return;
-    }
-
-    setState(() {
-      _isDeviceLocked = status.isLocked;
-      _deviceLockMessage = status.message.isEmpty
-          ? 'Device is locked.'
-          : status.message;
-    });
-  }
-
-  void _startResetWatcher() {
-    _resetTimer?.cancel();
-
-    if (!_backgroundServicesEnabled ||
-        !_isDeepFreezeEnabled ||
-        _pendingResetRemaining == null) {
-      return;
-    }
-
-    if (_pendingResetRemaining == Duration.zero) {
-      _runPendingReset();
-      return;
-    }
-
-    _resetTimer = Timer.periodic(const Duration(seconds: 1), (timer) async {
-      final prefs = await SharedPreferences.getInstance();
-      final resetAtMillis = prefs.getInt(AppSettings.pendingResetAtKey);
-
-      if (resetAtMillis == null) {
-        timer.cancel();
+    DeviceLockService.instance.start(
+      interval: const Duration(seconds: 5),
+      onChanged: (snapshot) {
         if (!mounted) {
           return;
         }
         setState(() {
-          _pendingResetRemaining = null;
+          _isDeviceLocked = snapshot.isLocked;
+          _deviceLockMessage = snapshot.message;
         });
-        return;
-      }
-
-      final remaining = DateTime.fromMillisecondsSinceEpoch(
-        resetAtMillis,
-      ).difference(DateTime.now());
-
-      if (!mounted) {
-        timer.cancel();
-        return;
-      }
-
-      if (remaining <= Duration.zero) {
-        timer.cancel();
-        setState(() {
-          _pendingResetRemaining = Duration.zero;
-        });
-        await _runPendingReset();
-        return;
-      }
-
-      setState(() {
-        _pendingResetRemaining = remaining;
-      });
-    });
+      },
+    );
   }
 
-  Future<void> _runPendingReset() async {
-    final prefs = await SharedPreferences.getInstance();
-    final packages =
-        prefs.getStringList(AppSettings.allowedAppsKey) ?? <String>[];
-
-    try {
-      await _platformChannel.invokeMethod<void>('returnLauncherToFront');
-    } on PlatformException {
-      // Best effort only.
-    }
-
-    await CustomerAccountService.clearCurrentCustomer();
-
-    if (packages.isNotEmpty) {
-      try {
-        await _platformChannel.invokeMethod<void>(
-          'resetWhitelistedApps',
-          <String, dynamic>{'packageNames': packages},
-        );
-      } on PlatformException {
-        // Keep the UI responsive even if the device does not permit package reset.
-      }
-    }
-
-    await AppSettings.clearPendingReset();
-
-    if (!mounted) {
-      return;
-    }
-
-    setState(() {
-      _pendingResetRemaining = null;
-      _currentCustomerUsername = null;
-      _currentCustomerRole = null;
-    });
-
-    try {
-      await _platformChannel.invokeMethod<void>('restartApp');
-    } on PlatformException {
-      // Best effort only.
-    }
+  void _startResetWatcher() {
+    DeepFreezeResetService.instance.start(
+      enabled: _isDeepFreezeEnabled,
+      backgroundServicesEnabled: _backgroundServicesEnabled,
+      pendingResetRemaining: _pendingResetRemaining,
+      onRemainingChanged: (remaining) {
+        if (!mounted) {
+          return;
+        }
+        setState(() {
+          _pendingResetRemaining = remaining;
+        });
+      },
+    );
   }
 
   Future<void> _startCoinSession(String? wallpaperPath) async {
@@ -751,8 +580,8 @@ class _ArcadeLaunchPageState extends State<ArcadeLaunchPage>
       if (_isStandaloneMode) {
         final launcherDeviceId =
             await DeviceIdentityService.getOrCreateDeviceId();
-        final controller = StandaloneMqttService.instance;
-        final connected = await controller.connectBySavedHost();
+        final controller = ControllerCommunicationService.instance;
+        final connected = await controller.connect();
 
         if (!mounted) {
           return;
