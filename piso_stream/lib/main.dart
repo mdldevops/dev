@@ -17,7 +17,6 @@ import 'services/controller_communication_service.dart';
 import 'services/deep_freeze_reset_service.dart';
 import 'services/device_identity_service.dart';
 import 'services/device_lock_service.dart';
-import 'services/device_state_sync_service.dart';
 import 'services/remote_command_service.dart';
 import 'services/service_manager.dart';
 import 'services/api_service.dart';
@@ -140,10 +139,11 @@ class _ArcadeLaunchPageState extends State<ArcadeLaunchPage>
   int? _chargerRelayPin;
   PageRoute<dynamic>? _route;
   Timer? _customerIdleTimer;
-  String? _deviceId;
   bool _isStartingCoinSession = false;
   bool _backgroundServicesEnabled = true;
   bool _isRestoringMenuPage = false;
+  StreamSubscription<Duration?>? _deepFreezeResetSubscription;
+  StreamSubscription<DeviceLockSnapshot>? _deviceLockSubscription;
 
   bool get _isStandaloneMode => AppSettings.isStandaloneModeValue(_setupMode);
 
@@ -151,6 +151,7 @@ class _ArcadeLaunchPageState extends State<ArcadeLaunchPage>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _observeAppServices();
     _enableKioskMode();
     _loadLauncherVersion();
     _loadSavedSettings();
@@ -176,9 +177,8 @@ class _ArcadeLaunchPageState extends State<ArcadeLaunchPage>
     }
     WidgetsBinding.instance.removeObserver(this);
     _customerIdleTimer?.cancel();
-    unawaited(DeepFreezeResetService.instance.stop());
-    unawaited(DeviceLockService.instance.stop());
-    unawaited(DeviceStateSyncService.instance.stop());
+    _deepFreezeResetSubscription?.cancel();
+    _deviceLockSubscription?.cancel();
     super.dispose();
   }
 
@@ -190,7 +190,7 @@ class _ArcadeLaunchPageState extends State<ArcadeLaunchPage>
 
   @override
   void didPushNext() {
-    unawaited(DeviceStateSyncService.instance.stop());
+    // Application-level services continue under PisoStreamServiceManager.
   }
 
   @override
@@ -199,7 +199,30 @@ class _ArcadeLaunchPageState extends State<ArcadeLaunchPage>
       _refreshChargingMonitor();
       _enableKioskMode();
       _loadSavedSettings();
+      unawaited(PisoStreamServiceManager.instance.applySettings());
     }
+  }
+
+  void _observeAppServices() {
+    _deepFreezeResetSubscription =
+        DeepFreezeResetService.instance.remainingChanges.listen((remaining) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _pendingResetRemaining = remaining;
+      });
+    });
+    _deviceLockSubscription =
+        DeviceLockService.instance.snapshots.listen((snapshot) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _isDeviceLocked = snapshot.isLocked;
+        _deviceLockMessage = snapshot.message;
+      });
+    });
   }
 
   Future<void> _refreshChargingMonitor() async {
@@ -263,9 +286,6 @@ class _ArcadeLaunchPageState extends State<ArcadeLaunchPage>
     final setupMode =
         prefs.getString(AppSettings.setupModeKey) ??
         AppSettings.setupModeServer;
-    if (AppSettings.isStandaloneModeValue(setupMode)) {
-      unawaited(RemoteCommandService.instance.stop());
-    }
     final gracePeriodLabel =
         prefs.getString(AppSettings.gracePeriodKey) ??
         AppSettings.defaultGracePeriodLabel;
@@ -376,7 +396,6 @@ class _ArcadeLaunchPageState extends State<ArcadeLaunchPage>
       });
     }
 
-    _startResetWatcher();
     _restoreMenuPageIfSessionIsActive(
       currentCustomerUsername: currentCustomer,
       currentCustomerRole: currentCustomerRole,
@@ -388,35 +407,15 @@ class _ArcadeLaunchPageState extends State<ArcadeLaunchPage>
     );
     await _startCustomerIdleTimer();
     if (!_backgroundServicesEnabled) {
-      unawaited(DeviceStateSyncService.instance.stop());
-      unawaited(DeviceLockService.instance.stop());
       return;
     }
     if (_isStandaloneMode) {
-      unawaited(DeviceStateSyncService.instance.stop());
-      unawaited(DeviceLockService.instance.stop());
       setState(() {
         _isDeviceLocked = false;
         _deviceLockMessage = 'Device is ready.';
       });
       return;
     }
-
-    _startDeviceLockWatcher();
-    _initializeDeviceStateSync();
-  }
-
-  Future<void> _initializeDeviceStateSync() async {
-    if (_isStandaloneMode || !_backgroundServicesEnabled) {
-      unawaited(DeviceStateSyncService.instance.stop());
-      return;
-    }
-
-    _deviceId ??= await DeviceIdentityService.getOrCreateDeviceId();
-    DeviceStateSyncService.instance.start(
-      interval: const Duration(seconds: 30),
-      snapshotProvider: _buildDeviceStateSnapshot,
-    );
   }
 
   void _restoreMenuPageIfSessionIsActive({
@@ -452,8 +451,6 @@ class _ArcadeLaunchPageState extends State<ArcadeLaunchPage>
 
     _isRestoringMenuPage = true;
     _customerIdleTimer?.cancel();
-    unawaited(DeviceLockService.instance.stop());
-    unawaited(DeviceStateSyncService.instance.stop());
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) {
         _isRestoringMenuPage = false;
@@ -485,73 +482,6 @@ class _ArcadeLaunchPageState extends State<ArcadeLaunchPage>
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(AppSettings.returnToMenuOnHomeKey);
     await prefs.remove(AppSettings.returnToMenuSessionExpiresAtKey);
-  }
-
-  Future<DeviceStateSnapshot?> _buildDeviceStateSnapshot() async {
-    if (_isStandaloneMode || !_backgroundServicesEnabled) {
-      return null;
-    }
-
-    final deviceId = _deviceId;
-    if (deviceId == null || deviceId.isEmpty) {
-      return null;
-    }
-
-    final prefs = await SharedPreferences.getInstance();
-    final expiresAtMillis = prefs.getInt(AppSettings.sessionExpiresAtKey);
-    final expiresAt = expiresAtMillis == null
-        ? null
-        : DateTime.fromMillisecondsSinceEpoch(expiresAtMillis);
-    final hasSessionExpiry =
-        expiresAt != null && expiresAt.isAfter(DateTime.now());
-    final isActiveCustomerSession =
-        (_currentCustomerRole ?? 'customer') != 'admin' && hasSessionExpiry;
-    final remainingSeconds = isActiveCustomerSession
-        ? expiresAt!.difference(DateTime.now()).inSeconds.clamp(0, 864000)
-        : 0;
-    return DeviceStateSnapshot(
-      deviceId: deviceId,
-      remainingSeconds: remainingSeconds,
-      isSessionActive: isActiveCustomerSession,
-      username: _currentCustomerUsername,
-      role: _currentCustomerRole,
-      chargerRelayPin: _chargerRelayPin,
-    );
-  }
-
-  void _startDeviceLockWatcher() {
-    if (_isStandaloneMode || !_backgroundServicesEnabled) {
-      unawaited(DeviceLockService.instance.stop());
-      return;
-    }
-    DeviceLockService.instance.start(
-      interval: const Duration(seconds: 5),
-      onChanged: (snapshot) {
-        if (!mounted) {
-          return;
-        }
-        setState(() {
-          _isDeviceLocked = snapshot.isLocked;
-          _deviceLockMessage = snapshot.message;
-        });
-      },
-    );
-  }
-
-  void _startResetWatcher() {
-    DeepFreezeResetService.instance.start(
-      enabled: _isDeepFreezeEnabled,
-      backgroundServicesEnabled: _backgroundServicesEnabled,
-      pendingResetRemaining: _pendingResetRemaining,
-      onRemainingChanged: (remaining) {
-        if (!mounted) {
-          return;
-        }
-        setState(() {
-          _pendingResetRemaining = remaining;
-        });
-      },
-    );
   }
 
   Future<void> _startCoinSession(String? wallpaperPath) async {

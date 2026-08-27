@@ -1,7 +1,11 @@
 import 'dart:async';
 
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../app_settings.dart';
 import 'api_service.dart';
 import 'battery_monitor_service.dart';
+import 'device_identity_service.dart';
 
 class DeviceStateSnapshot {
   const DeviceStateSnapshot({
@@ -27,15 +31,12 @@ class DeviceStateSyncService {
   static final DeviceStateSyncService instance = DeviceStateSyncService._();
 
   Timer? _timer;
-  Future<DeviceStateSnapshot?> Function()? _snapshotProvider;
   bool _isSyncing = false;
 
-  void start({
-    required Duration interval,
-    required Future<DeviceStateSnapshot?> Function() snapshotProvider,
-  }) {
-    _snapshotProvider = snapshotProvider;
-    _timer?.cancel();
+  void start({Duration interval = const Duration(seconds: 30)}) {
+    if (_timer?.isActive == true) {
+      return;
+    }
     unawaited(syncNow());
     _timer = Timer.periodic(interval, (_) {
       unawaited(syncNow());
@@ -47,14 +48,9 @@ class DeviceStateSyncService {
       return;
     }
 
-    final provider = _snapshotProvider;
-    if (provider == null) {
-      return;
-    }
-
     _isSyncing = true;
     try {
-      final snapshot = await provider();
+      final snapshot = await _buildSnapshot();
       if (snapshot == null || snapshot.deviceId.isEmpty) {
         return;
       }
@@ -79,6 +75,46 @@ class DeviceStateSyncService {
   Future<void> stop() async {
     _timer?.cancel();
     _timer = null;
-    _snapshotProvider = null;
+  }
+
+  Future<DeviceStateSnapshot?> _buildSnapshot() async {
+    final prefs = await SharedPreferences.getInstance();
+    final backgroundEnabled =
+        prefs.getBool(AppSettings.backgroundServicesEnabledKey) ?? true;
+    final setupMode =
+        prefs.getString(AppSettings.setupModeKey) ?? AppSettings.setupModeServer;
+    if (!backgroundEnabled || AppSettings.isStandaloneModeValue(setupMode)) {
+      return null;
+    }
+
+    final deviceId = await DeviceIdentityService.getOrCreateDeviceId();
+    final username = prefs.getString(AppSettings.currentCustomerKey)?.trim();
+    final role = prefs.getString(AppSettings.currentCustomerRoleKey)?.trim();
+    final normalizedRole = role?.toLowerCase();
+    final expiresAtMillis = prefs.getInt(AppSettings.sessionExpiresAtKey);
+    final expiresAt = expiresAtMillis == null
+        ? null
+        : DateTime.fromMillisecondsSinceEpoch(expiresAtMillis);
+    final hasSessionExpiry =
+        expiresAt != null && expiresAt.isAfter(DateTime.now());
+    final isAdminSession = normalizedRole == 'admin';
+    final isActiveSession =
+        username != null &&
+        username.isNotEmpty &&
+        (isAdminSession || hasSessionExpiry);
+    final remainingSeconds = hasSessionExpiry
+        ? expiresAt!.difference(DateTime.now()).inSeconds.clamp(0, 864000)
+        : 0;
+
+    return DeviceStateSnapshot(
+      deviceId: deviceId,
+      remainingSeconds: remainingSeconds,
+      isSessionActive: isActiveSession,
+      username: username == null || username.isEmpty ? null : username,
+      role: role == null || role.isEmpty ? null : role,
+      chargerRelayPin: int.tryParse(
+        prefs.getString(AppSettings.chargerRelayPinKey) ?? '26',
+      ),
+    );
   }
 }

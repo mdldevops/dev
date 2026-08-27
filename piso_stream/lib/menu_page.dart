@@ -16,6 +16,7 @@ import 'services/controller_communication_service.dart';
 import 'services/customer_account_service.dart';
 import 'services/device_identity_service.dart';
 import 'services/device_state_sync_service.dart';
+import 'services/service_manager.dart';
 import 'theme_provider.dart';
 
 class MenuPage extends StatefulWidget {
@@ -108,14 +109,13 @@ class _MenuPageState extends State<MenuPage> {
     }
     _loadWhitelistApps();
     _loadCurrentCustomer();
-    _initializeDeviceStateSync();
+    _initializeSessionState();
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(_lifecycleObserver);
     _timer?.cancel();
-    unawaited(DeviceStateSyncService.instance.stop());
     unawaited(_cancelSessionMonitoring());
     unawaited(_cancelSessionWarningNotification());
     super.dispose();
@@ -144,7 +144,7 @@ class _MenuPageState extends State<MenuPage> {
     await prefs.remove(AppSettings.returnToMenuSessionExpiresAtKey);
   }
 
-  Future<void> _initializeDeviceStateSync() async {
+  Future<void> _initializeSessionState() async {
     final prefs = await SharedPreferences.getInstance();
     _setupMode =
         prefs.getString(AppSettings.setupModeKey) ??
@@ -159,43 +159,13 @@ class _MenuPageState extends State<MenuPage> {
         _sessionExpiresAt!.millisecondsSinceEpoch,
       );
     }
-    if (_isStandaloneMode) {
-      unawaited(DeviceStateSyncService.instance.stop());
-    } else {
+    if (!_isStandaloneMode) {
       _deviceId = await DeviceIdentityService.getOrCreateDeviceId();
     }
     if (!widget.isOpenTime) {
       await _scheduleSessionMonitoring();
     }
-    if (!_isStandaloneMode) {
-      DeviceStateSyncService.instance.start(
-        interval: const Duration(seconds: 5),
-        snapshotProvider: _buildDeviceStateSnapshot,
-      );
-      await DeviceStateSyncService.instance.syncNow();
-    }
-  }
-
-  Future<DeviceStateSnapshot?> _buildDeviceStateSnapshot() async {
-    if (_isStandaloneMode) {
-      return null;
-    }
-
-    final deviceId = _deviceId;
-    if (deviceId == null || deviceId.isEmpty) {
-      return null;
-    }
-
-    _refreshRemainingTimeFromClock();
-
-    return DeviceStateSnapshot(
-      deviceId: deviceId,
-      remainingSeconds: widget.isOpenTime ? 0 : _visibleRemainingTime.inSeconds,
-      isSessionActive: true,
-      username: _currentCustomerUsername,
-      role: _currentCustomerRole,
-      chargerRelayPin: _chargerRelayPin,
-    );
+    await DeviceStateSyncService.instance.syncNow();
   }
 
   Future<void> _markDeviceOffline() async {
@@ -259,6 +229,7 @@ class _MenuPageState extends State<MenuPage> {
       } else {
         await prefs.remove(AppSettings.pendingResetAtKey);
       }
+      await PisoStreamServiceManager.instance.applySettings();
     }
 
     if (!mounted) {

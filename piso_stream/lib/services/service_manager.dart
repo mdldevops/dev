@@ -48,13 +48,18 @@ class PisoStreamServiceManager {
     await SessionService.instance.start();
     await ControllerCommunicationService.instance.start();
     await ControllerCommunicationService.instance.applySettings();
+    await DeepFreezeResetService.instance.start();
 
     if (AppSettings.isStandaloneModeValue(setupMode)) {
       SocketService.disconnectShared();
       await RemoteCommandService.instance.stop();
+      await DeviceLockService.instance.stop();
+      await DeviceStateSyncService.instance.stop();
       return;
     }
 
+    DeviceLockService.instance.start();
+    DeviceStateSyncService.instance.start();
     await RemoteCommandService.instance.start();
   }
 

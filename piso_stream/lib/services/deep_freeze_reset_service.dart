@@ -17,21 +17,33 @@ class DeepFreezeResetService {
 
   Timer? _timer;
   bool _isRunningReset = false;
+  final StreamController<Duration?> _remainingController =
+      StreamController<Duration?>.broadcast();
 
-  void start({
-    required bool enabled,
-    required bool backgroundServicesEnabled,
-    required Duration? pendingResetRemaining,
-    required void Function(Duration? remaining) onRemainingChanged,
-  }) {
+  Stream<Duration?> get remainingChanges => _remainingController.stream;
+
+  Future<void> start() async {
     _timer?.cancel();
 
-    if (!backgroundServicesEnabled || !enabled || pendingResetRemaining == null) {
+    final prefs = await SharedPreferences.getInstance();
+    final backgroundEnabled =
+        prefs.getBool(AppSettings.backgroundServicesEnabledKey) ?? true;
+    final enabled = prefs.getBool(AppSettings.deepFreezeEnabledKey) ?? false;
+    final resetAtMillis = prefs.getInt(AppSettings.pendingResetAtKey);
+    final pendingResetRemaining = resetAtMillis == null
+        ? null
+        : DateTime.fromMillisecondsSinceEpoch(
+            resetAtMillis,
+          ).difference(DateTime.now());
+
+    if (!backgroundEnabled || !enabled || pendingResetRemaining == null) {
+      _remainingController.add(null);
       return;
     }
 
-    if (pendingResetRemaining == Duration.zero) {
-      unawaited(_runPendingReset(onRemainingChanged));
+    if (pendingResetRemaining <= Duration.zero) {
+      _remainingController.add(Duration.zero);
+      unawaited(_runPendingReset());
       return;
     }
 
@@ -41,7 +53,7 @@ class DeepFreezeResetService {
 
       if (resetAtMillis == null) {
         timer.cancel();
-        onRemainingChanged(null);
+        _remainingController.add(null);
         return;
       }
 
@@ -51,12 +63,12 @@ class DeepFreezeResetService {
 
       if (remaining <= Duration.zero) {
         timer.cancel();
-        onRemainingChanged(Duration.zero);
-        await _runPendingReset(onRemainingChanged);
+        _remainingController.add(Duration.zero);
+        await _runPendingReset();
         return;
       }
 
-      onRemainingChanged(remaining);
+      _remainingController.add(remaining);
     });
   }
 
@@ -65,9 +77,7 @@ class DeepFreezeResetService {
     _timer = null;
   }
 
-  Future<void> _runPendingReset(
-    void Function(Duration? remaining) onRemainingChanged,
-  ) async {
+  Future<void> _runPendingReset() async {
     if (_isRunningReset) {
       return;
     }
@@ -98,7 +108,7 @@ class DeepFreezeResetService {
       }
 
       await AppSettings.clearPendingReset();
-      onRemainingChanged(null);
+      _remainingController.add(null);
 
       try {
         await _platformChannel.invokeMethod<void>('restartApp');
