@@ -18,6 +18,7 @@ import 'services/controller_communication_service.dart';
 import 'services/controller_endpoint.dart';
 import 'services/device_identity_service.dart';
 import 'services/local_db_service.dart';
+import 'services/piso_coin_discovery_service.dart';
 import 'services/shelly_charger_service.dart';
 import 'services/service_manager.dart';
 import 'services/update_service.dart';
@@ -30,7 +31,8 @@ class SettingsPage extends StatefulWidget {
   State<SettingsPage> createState() => _SettingsPageState();
 }
 
-class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver {
+class _SettingsPageState extends State<SettingsPage>
+    with WidgetsBindingObserver {
   static const MethodChannel _platformChannel = MethodChannel(
     'com.example.piso_stream/installed_apps',
   );
@@ -58,17 +60,13 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
     text: AppSettings.defaultShellyOffUrl,
   );
   final TextEditingController _shellyToggleUrlController =
-      TextEditingController(
-        text: AppSettings.defaultShellyToggleUrl,
-      );
+      TextEditingController(text: AppSettings.defaultShellyToggleUrl);
   final TextEditingController _shellyUsernameController =
       TextEditingController();
   final TextEditingController _shellyPasswordController =
       TextEditingController();
   final TextEditingController _standaloneControllerIpController =
-      TextEditingController(
-        text: AppSettings.defaultStandaloneControllerIp,
-      );
+      TextEditingController(text: AppSettings.defaultStandaloneControllerIp);
   final TextEditingController _controllerSocketHostController =
       TextEditingController(text: AppSettings.defaultStandaloneControllerIp);
   final TextEditingController _controllerSocketPortController =
@@ -81,22 +79,16 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
       TextEditingController(
         text: AppSettings.defaultControllerHttpPort.toString(),
       );
-  final TextEditingController _onePesoMinutesController =
-      TextEditingController(
+  final TextEditingController _onePesoMinutesController = TextEditingController(
     text: '6',
   );
   final TextEditingController _fivePesoMinutesController =
-      TextEditingController(
-    text: '30',
-  );
-  final TextEditingController _tenPesoMinutesController =
-      TextEditingController(
+      TextEditingController(text: '30');
+  final TextEditingController _tenPesoMinutesController = TextEditingController(
     text: '60',
   );
   final TextEditingController _twentyPesoMinutesController =
-      TextEditingController(
-    text: '120',
-  );
+      TextEditingController(text: '120');
   double _volume = 0.5;
   double _userVolume = 0.5;
   bool _audioEnabled = false;
@@ -119,8 +111,7 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
   String? _activeSessionCustomer;
   String? _activeSessionRole;
   Duration? _activeSessionRemaining;
-  bool get _isStandaloneMode =>
-      AppSettings.isStandaloneModeValue(_setupMode);
+  bool get _isStandaloneMode => AppSettings.isStandaloneModeValue(_setupMode);
   bool _isBleConnecting = false;
   bool _isBleScanning = false;
   bool _chargingControlEnabled = true;
@@ -135,8 +126,8 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
   bool _isCheckingCoinController = false;
   String _coinControllerStatus = 'Not checked';
   bool _timeOverlayPermissionGranted = false;
-  StreamSubscription<Map<String, dynamic>>?
-      _coinControllerMessageSubscription;
+  StreamSubscription<Map<String, dynamic>>? _coinControllerMessageSubscription;
+  bool _isScanningPisoCoinControllers = false;
   bool _isCheckingForUpdates = false;
   bool _isInstallingUpdate = false;
   double? _updateDownloadProgress;
@@ -174,9 +165,7 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
       debugPrint('[ChargingMonitor][settings] requesting refresh');
       final result = await _platformChannel.invokeMapMethod<String, dynamic>(
         'refreshChargingMonitor',
-        {
-          'resetDecisionCache': false,
-        },
+        {'resetDecisionCache': false},
       );
       debugPrint(
         '[ChargingMonitor][settings] result=${result ?? <String, dynamic>{}}',
@@ -215,13 +204,11 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
       _shellyOffUrlController.text =
           prefs.getString(AppSettings.shellyChargeOffUrlKey) ??
           AppSettings.defaultShellyOffUrl;
-      _shellyUseToggle =
-          prefs.getBool(AppSettings.shellyUseToggleKey) ?? false;
+      _shellyUseToggle = prefs.getBool(AppSettings.shellyUseToggleKey) ?? false;
       _shellyToggleUrlController.text =
           prefs.getString(AppSettings.shellyToggleUrlKey) ??
           AppSettings.defaultShellyToggleUrl;
-      _shellyUseAuth =
-          prefs.getBool(AppSettings.shellyUseAuthKey) ?? false;
+      _shellyUseAuth = prefs.getBool(AppSettings.shellyUseAuthKey) ?? false;
       _shellyUsernameController.text =
           prefs.getString(AppSettings.shellyUsernameKey) ?? '';
       _shellyPasswordController.text =
@@ -229,23 +216,24 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
       _standaloneControllerIpController.text =
           prefs.getString(AppSettings.standaloneControllerIpKey) ??
           AppSettings.defaultStandaloneControllerIp;
-      final legacyControllerHost = _standaloneControllerIpController.text.trim();
-      final savedSocketHost =
-          prefs.getString(AppSettings.controllerSocketHostKey)?.trim();
-      final savedHttpHost =
-          prefs.getString(AppSettings.controllerHttpHostKey)?.trim();
-      _controllerSocketHostController.text =
-          savedSocketHost?.isNotEmpty == true
-              ? savedSocketHost!
-              : legacyControllerHost;
+      final legacyControllerHost = _standaloneControllerIpController.text
+          .trim();
+      final savedSocketHost = prefs
+          .getString(AppSettings.controllerSocketHostKey)
+          ?.trim();
+      final savedHttpHost = prefs
+          .getString(AppSettings.controllerHttpHostKey)
+          ?.trim();
+      _controllerSocketHostController.text = savedSocketHost?.isNotEmpty == true
+          ? savedSocketHost!
+          : legacyControllerHost;
       _controllerSocketPortController.text =
           (prefs.getInt(AppSettings.controllerSocketPortKey) ??
                   AppSettings.defaultControllerSocketPort)
               .toString();
-      _controllerHttpHostController.text =
-          savedHttpHost?.isNotEmpty == true
-              ? savedHttpHost!
-              : legacyControllerHost;
+      _controllerHttpHostController.text = savedHttpHost?.isNotEmpty == true
+          ? savedHttpHost!
+          : legacyControllerHost;
       _controllerHttpPortController.text =
           (prefs.getInt(AppSettings.controllerHttpPortKey) ??
                   AppSettings.defaultControllerHttpPort)
@@ -265,8 +253,7 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
           prefs.getBool(AppSettings.kioskModeEnabledKey) ?? true;
       _backgroundServicesEnabled =
           prefs.getBool(AppSettings.backgroundServicesEnabledKey) ?? true;
-      _allowAppUpdates =
-          prefs.getBool(AppSettings.allowAppUpdatesKey) ?? false;
+      _allowAppUpdates = prefs.getBool(AppSettings.allowAppUpdatesKey) ?? false;
       _audioEnabled = prefs.getBool(AppSettings.audioEnabledKey) ?? false;
       _audioLoop = prefs.getBool(AppSettings.audioLoopKey) ?? true;
       _volume = prefs.getDouble(AppSettings.audioVolumeKey) ?? 0.5;
@@ -313,7 +300,6 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
       _twentyPesoMinutesController.text = localConfig.twentyPesoMinutes
           .toString();
     });
-
   }
 
   Future<void> _loadDeviceOwnerStatus() async {
@@ -444,9 +430,7 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
         return;
       }
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Overlay test started for 2 minutes.'),
-        ),
+        const SnackBar(content: Text('Overlay test started for 2 minutes.')),
       );
     } on PlatformException catch (error) {
       if (!mounted) {
@@ -455,9 +439,7 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
 
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(
-            error.message ?? 'Unable to start time overlay test.',
-          ),
+          content: Text(error.message ?? 'Unable to start time overlay test.'),
         ),
       );
     }
@@ -475,28 +457,31 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
       });
     });
 
-    _chargerStatusSubscription = BleChargerService.instance.statusMessages.listen((
-      message,
-    ) {
-      if (!mounted) {
-        return;
-      }
-      setState(() {
-        _chargerBleStatus = message;
-        _isBleConnecting = false;
-        _isBleScanning = false;
-      });
-    });
+    _chargerStatusSubscription = BleChargerService.instance.statusMessages
+        .listen((message) {
+          if (!mounted) {
+            return;
+          }
+          setState(() {
+            _chargerBleStatus = message;
+            _isBleConnecting = false;
+            _isBleScanning = false;
+          });
+        });
 
-    _coinControllerMessageSubscription =
-        ControllerCommunicationService.instance.messages.listen((message) {
+    _coinControllerMessageSubscription = ControllerCommunicationService
+        .instance
+        .messages
+        .listen((message) {
           if (!mounted) {
             return;
           }
           setState(() {
             _isCheckingCoinController = false;
             _coinControllerStatus =
-                (message['message'] ?? message['type'] ?? 'Coin controller update')
+                (message['message'] ??
+                        message['type'] ??
+                        'Coin controller update')
                     .toString();
           });
         });
@@ -516,17 +501,18 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
     final expiresAtMillis = prefs.getInt(AppSettings.sessionExpiresAtKey);
     final remaining = expiresAtMillis == null
         ? null
-        : DateTime.fromMillisecondsSinceEpoch(expiresAtMillis).difference(
-            DateTime.now(),
-          );
+        : DateTime.fromMillisecondsSinceEpoch(
+            expiresAtMillis,
+          ).difference(DateTime.now());
 
     if (!mounted) {
       return;
     }
 
     setState(() {
-      _activeSessionCustomer =
-          customer == null || customer.isEmpty ? null : customer;
+      _activeSessionCustomer = customer == null || customer.isEmpty
+          ? null
+          : customer;
       _activeSessionRole = role == null || role.isEmpty ? null : role;
       _activeSessionRemaining = remaining == null
           ? null
@@ -565,14 +551,8 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
           hasActiveSession ? Icons.timer : Icons.timer_off,
           color: hasActiveSession ? Colors.cyanAccent : Colors.white54,
         ),
-        title: Text(
-          title,
-          style: const TextStyle(color: Colors.white),
-        ),
-        subtitle: Text(
-          subtitle,
-          style: const TextStyle(color: Colors.white70),
-        ),
+        title: Text(title, style: const TextStyle(color: Colors.white)),
+        subtitle: Text(subtitle, style: const TextStyle(color: Colors.white70)),
       ),
     );
   }
@@ -668,7 +648,9 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
 
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(error.message ?? 'Unable to reboot the device right now.'),
+          content: Text(
+            error.message ?? 'Unable to reboot the device right now.',
+          ),
         ),
       );
     }
@@ -705,7 +687,8 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
         int.tryParse(_controllerHttpPortController.text.trim()) ??
         AppSettings.defaultControllerHttpPort;
     final activeControllerHost =
-        _controllerCommunicationMode == AppSettings.controllerCommunicationModeHttp
+        _controllerCommunicationMode ==
+            AppSettings.controllerCommunicationModeHttp
         ? httpHost
         : socketHost;
     await prefs.setString(
@@ -744,18 +727,12 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
       AppSettings.shellyChargeOffUrlKey,
       _shellyOffUrlController.text.trim(),
     );
-    await prefs.setBool(
-      AppSettings.shellyUseToggleKey,
-      _shellyUseToggle,
-    );
+    await prefs.setBool(AppSettings.shellyUseToggleKey, _shellyUseToggle);
     await prefs.setString(
       AppSettings.shellyToggleUrlKey,
       _shellyToggleUrlController.text.trim(),
     );
-    await prefs.setBool(
-      AppSettings.shellyUseAuthKey,
-      _shellyUseAuth,
-    );
+    await prefs.setBool(AppSettings.shellyUseAuthKey, _shellyUseAuth);
     await prefs.setString(
       AppSettings.shellyUsernameKey,
       _shellyUsernameController.text.trim(),
@@ -772,14 +749,8 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
       AppSettings.landscapeWallpaperKey,
       _landscapeWallpaperPath ?? '',
     );
-    await prefs.setBool(
-      AppSettings.deepFreezeEnabledKey,
-      isDeepFreezeEnabled,
-    );
-    await prefs.setBool(
-      AppSettings.kioskModeEnabledKey,
-      _kioskModeEnabled,
-    );
+    await prefs.setBool(AppSettings.deepFreezeEnabledKey, isDeepFreezeEnabled);
+    await prefs.setBool(AppSettings.kioskModeEnabledKey, _kioskModeEnabled);
     await prefs.setBool(
       AppSettings.backgroundServicesEnabledKey,
       _backgroundServicesEnabled,
@@ -832,7 +803,9 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
 
     if (_lowTimeAlertsEnabled) {
       try {
-        await _platformChannel.invokeMethod<void>('requestNotificationPermission');
+        await _platformChannel.invokeMethod<void>(
+          'requestNotificationPermission',
+        );
       } on PlatformException {
         // Best effort only.
       }
@@ -847,8 +820,7 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
 
     final startBelowPercent =
         int.tryParse(_chargeStartController.text.trim()) ?? 20;
-    final stopAtPercent =
-        int.tryParse(_chargeStopController.text.trim()) ?? 80;
+    final stopAtPercent = int.tryParse(_chargeStopController.text.trim()) ?? 80;
 
     if (startBelowPercent >= stopAtPercent) {
       if (!mounted) {
@@ -857,7 +829,9 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
 
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Start charging threshold must be below stop threshold.'),
+          content: Text(
+            'Start charging threshold must be below stop threshold.',
+          ),
         ),
       );
       return;
@@ -870,7 +844,8 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
       ShellyChargerService.instance.resetChargingDecisionCache();
     } else if (_chargerControlMode == AppSettings.chargerControlModeBle) {
       BleChargerService.instance.resetChargingDecisionCache();
-      final launcherDeviceId = await DeviceIdentityService.getOrCreateDeviceId();
+      final launcherDeviceId =
+          await DeviceIdentityService.getOrCreateDeviceId();
       chargingSaved = await BleChargerService.instance.pushChargingConfig(
         launcherDeviceId: launcherDeviceId,
         launcherDeviceName: _deviceNameController.text.trim().isEmpty
@@ -884,18 +859,19 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
       ShellyChargerService.instance.resetChargingDecisionCache();
       final batteryLevel = await _getCurrentBatteryLevel();
       if (batteryLevel != null) {
-        chargingSaved = await ShellyChargerService.instance.syncChargingDecision(
-          batteryLevel: batteryLevel,
-          startBelowPercent: startBelowPercent,
-          stopAtPercent: stopAtPercent,
-          onUrl: _shellyOnUrlController.text.trim(),
-          offUrl: _shellyOffUrlController.text.trim(),
-          useToggle: _shellyUseToggle,
-          toggleUrl: _shellyToggleUrlController.text.trim(),
-          useAuth: _shellyUseAuth,
-          username: _shellyUsernameController.text.trim(),
-          password: _shellyPasswordController.text,
-        );
+        chargingSaved = await ShellyChargerService.instance
+            .syncChargingDecision(
+              batteryLevel: batteryLevel,
+              startBelowPercent: startBelowPercent,
+              stopAtPercent: stopAtPercent,
+              onUrl: _shellyOnUrlController.text.trim(),
+              offUrl: _shellyOffUrlController.text.trim(),
+              useToggle: _shellyUseToggle,
+              toggleUrl: _shellyToggleUrlController.text.trim(),
+              useAuth: _shellyUseAuth,
+              username: _shellyUsernameController.text.trim(),
+              password: _shellyPasswordController.text,
+            );
       }
     }
 
@@ -904,12 +880,12 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
     }
 
     try {
-      debugPrint('[ChargingMonitor][settings-save] requesting refresh reset=true');
+      debugPrint(
+        '[ChargingMonitor][settings-save] requesting refresh reset=true',
+      );
       final result = await _platformChannel.invokeMapMethod<String, dynamic>(
         'refreshChargingMonitor',
-        {
-          'resetDecisionCache': true,
-        },
+        {'resetDecisionCache': true},
       );
       debugPrint(
         '[ChargingMonitor][settings-save] result=${result ?? <String, dynamic>{}}',
@@ -936,11 +912,7 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
 
     ScaffoldMessenger.of(
       context,
-    ).showSnackBar(
-      SnackBar(
-        content: Text(saveMessage),
-      ),
-    );
+    ).showSnackBar(SnackBar(content: Text(saveMessage)));
 
     if (shouldRestartForBackgroundServices) {
       await Future<void>.delayed(const Duration(milliseconds: 600));
@@ -1059,6 +1031,116 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
     });
   }
 
+  Future<void> _scanPisoCoinControllers() async {
+    if (_isScanningPisoCoinControllers) {
+      return;
+    }
+
+    setState(() {
+      _isScanningPisoCoinControllers = true;
+      _coinControllerStatus = 'Scanning for PisoCoin controllers...';
+    });
+
+    try {
+      const discoveryService = PisoCoinDiscoveryService();
+      final devices = await discoveryService.scan();
+
+      if (!mounted) {
+        return;
+      }
+
+      if (devices.isEmpty) {
+        setState(() {
+          _coinControllerStatus =
+              'No PisoCoin controller found on this network.';
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('No PisoCoin controller found on this network.'),
+          ),
+        );
+        return;
+      }
+
+      final selectedDevice = devices.length == 1
+          ? devices.first
+          : await _showPisoCoinControllerPicker(devices);
+
+      if (!mounted || selectedDevice == null) {
+        return;
+      }
+
+      setState(() {
+        _controllerHttpHostController.text = selectedDevice.hostname;
+        _controllerHttpPortController.text = selectedDevice.port.toString();
+        _coinControllerStatus =
+            'Found ${selectedDevice.hostname}. Press Save to use it.';
+      });
+    } catch (_) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _coinControllerStatus =
+            'Unable to scan this network for PisoCoin controllers.';
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Unable to scan this network for PisoCoin controllers.',
+          ),
+        ),
+      );
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isScanningPisoCoinControllers = false;
+        });
+      }
+    }
+  }
+
+  Future<PisoCoinDiscoveredDevice?> _showPisoCoinControllerPicker(
+    List<PisoCoinDiscoveredDevice> devices,
+  ) {
+    return showModalBottomSheet<PisoCoinDiscoveredDevice>(
+      context: context,
+      backgroundColor: const Color(0xFF111827),
+      builder: (context) {
+        return SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const ListTile(
+                title: Text(
+                  'PisoCoin Controllers',
+                  style: TextStyle(color: Colors.white),
+                ),
+              ),
+              for (final device in devices)
+                ListTile(
+                  leading: const Icon(Icons.router, color: Colors.tealAccent),
+                  title: Text(
+                    device.hostname,
+                    style: const TextStyle(color: Colors.white),
+                  ),
+                  subtitle: Text(
+                    device.ipAddress == null
+                        ? 'Port ${device.port}'
+                        : '${device.ipAddress}:${device.port}',
+                    style: const TextStyle(color: Colors.white70),
+                  ),
+                  onTap: () {
+                    Navigator.of(context).pop(device);
+                  },
+                ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
   Future<void> _checkCoinControllerConnection() async {
     if (!mounted) {
       return;
@@ -1070,11 +1152,13 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
 
     try {
       final isHttpMode =
-          _controllerCommunicationMode == AppSettings.controllerCommunicationModeHttp;
+          _controllerCommunicationMode ==
+          AppSettings.controllerCommunicationModeHttp;
       final host = isHttpMode
           ? _controllerHttpHostController.text.trim()
           : _controllerSocketHostController.text.trim();
-      final port = int.tryParse(
+      final port =
+          int.tryParse(
             isHttpMode
                 ? _controllerHttpPortController.text.trim()
                 : _controllerSocketPortController.text.trim(),
@@ -1089,8 +1173,8 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
         host: host,
         port: port,
       );
-      final connected =
-          await ControllerCommunicationService.instance.checkEndpoint(endpoint);
+      final connected = await ControllerCommunicationService.instance
+          .checkEndpoint(endpoint);
       if (!mounted) {
         return;
       }
@@ -1107,7 +1191,7 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                   : 'Connected to coin controller at '
                         '$savedAddress ($resolvedAddress):$connectedPort'
             : 'Unable to reach the coin controller. '
-                'Mode: ${endpoint.label}, Host: ${endpoint.host}, Port: ${endpoint.port}';
+                  'Mode: ${endpoint.label}, Host: ${endpoint.host}, Port: ${endpoint.port}';
       });
     } catch (error) {
       if (!mounted) {
@@ -1128,11 +1212,9 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
   }
 
   Future<void> _openStandaloneSalesPage() async {
-    await Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (_) => const StandaloneSalesPage(),
-      ),
-    );
+    await Navigator.of(
+      context,
+    ).push(MaterialPageRoute(builder: (_) => const StandaloneSalesPage()));
   }
 
   Future<void> _pickAudioFile() async {
@@ -1158,9 +1240,9 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
       _audioPath = path;
     });
 
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Audio file selected.')),
-    );
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(const SnackBar(content: Text('Audio file selected.')));
   }
 
   Future<void> _pickCoinAudioFile() async {
@@ -1211,9 +1293,9 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
       _coinAudioPath = path;
     });
 
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Coin/time audio selected.')),
-    );
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(const SnackBar(content: Text('Coin/time audio selected.')));
   }
 
   Future<void> _pickLowTimeAlertAudioFile() async {
@@ -1862,16 +1944,18 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
         return;
       }
 
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Admin PIN updated.')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Admin PIN updated.')));
     } catch (error) {
       if (!mounted) {
         return;
       }
 
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(error.toString().replaceFirst('Exception: ', ''))),
+        SnackBar(
+          content: Text(error.toString().replaceFirst('Exception: ', '')),
+        ),
       );
     } finally {
       currentController.dispose();
@@ -1985,7 +2069,10 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                       },
                     ),
                     ExpansionTile(
-                      leading: const Icon(Icons.router, color: Colors.cyanAccent),
+                      leading: const Icon(
+                        Icons.router,
+                        color: Colors.cyanAccent,
+                      ),
                       title: const Text(
                         "Setup Mode",
                         style: TextStyle(color: Colors.white),
@@ -1993,7 +2080,8 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                       subtitle: Text(
                         _isStandaloneMode
                             ? _controllerCommunicationMode ==
-                                      AppSettings.controllerCommunicationModeHttp
+                                      AppSettings
+                                          .controllerCommunicationModeHttp
                                   ? "Launcher <-> coin_controller direct HTTP"
                                   : "Launcher <-> coin_controller direct Socket"
                             : "Launcher <-> Node.js <-> piso kiosk",
@@ -2054,7 +2142,8 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                             ),
                           ),
                           RadioListTile<String>(
-                            value: AppSettings.controllerCommunicationModeSocket,
+                            value:
+                                AppSettings.controllerCommunicationModeSocket,
                             groupValue: _controllerCommunicationMode,
                             activeColor: Colors.tealAccent,
                             title: const Text(
@@ -2104,36 +2193,45 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                                     Expanded(
                                       flex: 3,
                                       child: TextFormField(
-                                        controller: _controllerSocketHostController,
+                                        controller:
+                                            _controllerSocketHostController,
                                         enabled:
                                             _controllerCommunicationMode ==
                                             AppSettings
                                                 .controllerCommunicationModeSocket,
-                                        style: const TextStyle(color: Colors.white),
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                        ),
                                         decoration: const InputDecoration(
                                           labelText: 'Socket Host',
-                                          labelStyle:
-                                              TextStyle(color: Colors.white70),
+                                          labelStyle: TextStyle(
+                                            color: Colors.white70,
+                                          ),
                                           helperText: 'Example: 192.168.1.100',
-                                          helperStyle:
-                                              TextStyle(color: Colors.white54),
+                                          helperStyle: TextStyle(
+                                            color: Colors.white54,
+                                          ),
                                         ),
                                       ),
                                     ),
                                     const SizedBox(width: 12),
                                     Expanded(
                                       child: TextFormField(
-                                        controller: _controllerSocketPortController,
+                                        controller:
+                                            _controllerSocketPortController,
                                         enabled:
                                             _controllerCommunicationMode ==
                                             AppSettings
                                                 .controllerCommunicationModeSocket,
                                         keyboardType: TextInputType.number,
-                                        style: const TextStyle(color: Colors.white),
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                        ),
                                         decoration: const InputDecoration(
                                           labelText: 'Port',
-                                          labelStyle:
-                                              TextStyle(color: Colors.white70),
+                                          labelStyle: TextStyle(
+                                            color: Colors.white70,
+                                          ),
                                         ),
                                       ),
                                     ),
@@ -2145,41 +2243,73 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                                     Expanded(
                                       flex: 3,
                                       child: TextFormField(
-                                        controller: _controllerHttpHostController,
+                                        controller:
+                                            _controllerHttpHostController,
                                         enabled:
                                             _controllerCommunicationMode ==
                                             AppSettings
                                                 .controllerCommunicationModeHttp,
-                                        style: const TextStyle(color: Colors.white),
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                        ),
                                         decoration: const InputDecoration(
                                           labelText: 'HTTP Host',
-                                          labelStyle:
-                                              TextStyle(color: Colors.white70),
+                                          labelStyle: TextStyle(
+                                            color: Colors.white70,
+                                          ),
                                           helperText:
                                               'Example: pisocoin-A99B20.local or IP',
-                                          helperStyle:
-                                              TextStyle(color: Colors.white54),
+                                          helperStyle: TextStyle(
+                                            color: Colors.white54,
+                                          ),
                                         ),
                                       ),
                                     ),
                                     const SizedBox(width: 12),
                                     Expanded(
                                       child: TextFormField(
-                                        controller: _controllerHttpPortController,
+                                        controller:
+                                            _controllerHttpPortController,
                                         enabled:
                                             _controllerCommunicationMode ==
                                             AppSettings
                                                 .controllerCommunicationModeHttp,
                                         keyboardType: TextInputType.number,
-                                        style: const TextStyle(color: Colors.white),
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                        ),
                                         decoration: const InputDecoration(
                                           labelText: 'Port',
-                                          labelStyle:
-                                              TextStyle(color: Colors.white70),
+                                          labelStyle: TextStyle(
+                                            color: Colors.white70,
+                                          ),
                                         ),
                                       ),
                                     ),
                                   ],
+                                ),
+                                const SizedBox(height: 8),
+                                Align(
+                                  alignment: Alignment.centerLeft,
+                                  child: OutlinedButton.icon(
+                                    onPressed: _isScanningPisoCoinControllers
+                                        ? null
+                                        : _scanPisoCoinControllers,
+                                    icon: _isScanningPisoCoinControllers
+                                        ? const SizedBox(
+                                            width: 16,
+                                            height: 16,
+                                            child: CircularProgressIndicator(
+                                              strokeWidth: 2,
+                                            ),
+                                          )
+                                        : const Icon(Icons.search),
+                                    label: Text(
+                                      _isScanningPisoCoinControllers
+                                          ? 'Scanning...'
+                                          : 'Scan Network',
+                                    ),
+                                  ),
                                 ),
                               ],
                             ),
@@ -2196,7 +2326,9 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                           ),
                           ListTile(
                             leading: Icon(
-                              ControllerCommunicationService.instance.isConnected
+                              ControllerCommunicationService
+                                      .instance
+                                      .isConnected
                                   ? Icons.check_circle
                                   : Icons.error_outline,
                               color:
@@ -2247,10 +2379,14 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                                       child: TextFormField(
                                         controller: _onePesoMinutesController,
                                         keyboardType: TextInputType.number,
-                                        style: const TextStyle(color: Colors.white),
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                        ),
                                         decoration: const InputDecoration(
                                           labelText: 'Minutes',
-                                          labelStyle: TextStyle(color: Colors.white70),
+                                          labelStyle: TextStyle(
+                                            color: Colors.white70,
+                                          ),
                                         ),
                                       ),
                                     ),
@@ -2270,10 +2406,14 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                                       child: TextFormField(
                                         controller: _fivePesoMinutesController,
                                         keyboardType: TextInputType.number,
-                                        style: const TextStyle(color: Colors.white),
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                        ),
                                         decoration: const InputDecoration(
                                           labelText: 'Minutes',
-                                          labelStyle: TextStyle(color: Colors.white70),
+                                          labelStyle: TextStyle(
+                                            color: Colors.white70,
+                                          ),
                                         ),
                                       ),
                                     ),
@@ -2293,10 +2433,14 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                                       child: TextFormField(
                                         controller: _tenPesoMinutesController,
                                         keyboardType: TextInputType.number,
-                                        style: const TextStyle(color: Colors.white),
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                        ),
                                         decoration: const InputDecoration(
                                           labelText: 'Minutes',
-                                          labelStyle: TextStyle(color: Colors.white70),
+                                          labelStyle: TextStyle(
+                                            color: Colors.white70,
+                                          ),
                                         ),
                                       ),
                                     ),
@@ -2314,12 +2458,17 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                                     const SizedBox(width: 12),
                                     Expanded(
                                       child: TextFormField(
-                                        controller: _twentyPesoMinutesController,
+                                        controller:
+                                            _twentyPesoMinutesController,
                                         keyboardType: TextInputType.number,
-                                        style: const TextStyle(color: Colors.white),
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                        ),
                                         decoration: const InputDecoration(
                                           labelText: 'Minutes',
-                                          labelStyle: TextStyle(color: Colors.white70),
+                                          labelStyle: TextStyle(
+                                            color: Colors.white70,
+                                          ),
                                         ),
                                       ),
                                     ),
@@ -2332,20 +2481,25 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                       ],
                     ),
                     ExpansionTile(
-                      leading: const Icon(Icons.battery_charging_full, color: Colors.lightGreenAccent),
+                      leading: const Icon(
+                        Icons.battery_charging_full,
+                        color: Colors.lightGreenAccent,
+                      ),
                       title: const Text(
                         "Charging Control",
                         style: TextStyle(color: Colors.white),
                       ),
                       subtitle: Text(
-                        _chargerControlMode == AppSettings.chargerControlModeShelly
+                        _chargerControlMode ==
+                                AppSettings.chargerControlModeShelly
                             ? (_shellyUseAuth
                                   ? 'Shelly HTTP control with authorization.'
                                   : 'Shelly HTTP control without authorization.')
                             : _chargerBleStatus,
                         style: TextStyle(
                           color:
-                              _chargerControlMode == AppSettings.chargerControlModeShelly
+                              _chargerControlMode ==
+                                  AppSettings.chargerControlModeShelly
                               ? Colors.white70
                               : BleChargerService.instance.isConnected
                               ? Colors.greenAccent
@@ -2408,7 +2562,8 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                             },
                           ),
                         ),
-                        if (_chargerControlMode == AppSettings.chargerControlModeBle)
+                        if (_chargerControlMode ==
+                            AppSettings.chargerControlModeBle)
                           Padding(
                             padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
                             child: TextFormField(
@@ -2447,7 +2602,8 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                             ),
                           ),
                         ),
-                        if (_chargerControlMode == AppSettings.chargerControlModeShelly)
+                        if (_chargerControlMode ==
+                            AppSettings.chargerControlModeShelly)
                           SwitchListTile(
                             title: const Text(
                               'Use Shelly Toggle Command',
@@ -2464,7 +2620,8 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                               });
                             },
                           ),
-                        if (_chargerControlMode == AppSettings.chargerControlModeShelly &&
+                        if (_chargerControlMode ==
+                                AppSettings.chargerControlModeShelly &&
                             _shellyUseToggle)
                           Padding(
                             padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
@@ -2481,7 +2638,8 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                               ),
                             ),
                           ),
-                        if (_chargerControlMode == AppSettings.chargerControlModeShelly)
+                        if (_chargerControlMode ==
+                            AppSettings.chargerControlModeShelly)
                           Padding(
                             padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
                             child: TextFormField(
@@ -2502,7 +2660,8 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                               ),
                             ),
                           ),
-                        if (_chargerControlMode == AppSettings.chargerControlModeShelly)
+                        if (_chargerControlMode ==
+                            AppSettings.chargerControlModeShelly)
                           Padding(
                             padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
                             child: TextFormField(
@@ -2523,7 +2682,8 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                               ),
                             ),
                           ),
-                        if (_chargerControlMode == AppSettings.chargerControlModeShelly)
+                        if (_chargerControlMode ==
+                            AppSettings.chargerControlModeShelly)
                           Padding(
                             padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
                             child: Row(
@@ -2533,9 +2693,9 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                                     onPressed: _isTestingShellyCommand
                                         ? null
                                         : () => _testShellyCommand(
-                                              label: 'ON',
-                                              url: _shellyOnUrlController.text,
-                                            ),
+                                            label: 'ON',
+                                            url: _shellyOnUrlController.text,
+                                          ),
                                     icon: _isTestingShellyCommand
                                         ? const SizedBox(
                                             width: 16,
@@ -2554,9 +2714,9 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                                     onPressed: _isTestingShellyCommand
                                         ? null
                                         : () => _testShellyCommand(
-                                              label: 'OFF',
-                                              url: _shellyOffUrlController.text,
-                                            ),
+                                            label: 'OFF',
+                                            url: _shellyOffUrlController.text,
+                                          ),
                                     icon: const Icon(Icons.power_off),
                                     label: const Text('Test OFF'),
                                   ),
@@ -2564,7 +2724,8 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                               ],
                             ),
                           ),
-                        if (_chargerControlMode == AppSettings.chargerControlModeShelly)
+                        if (_chargerControlMode ==
+                            AppSettings.chargerControlModeShelly)
                           SwitchListTile(
                             title: const Text(
                               'Authorization',
@@ -2581,7 +2742,8 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                               });
                             },
                           ),
-                        if (_chargerControlMode == AppSettings.chargerControlModeShelly &&
+                        if (_chargerControlMode ==
+                                AppSettings.chargerControlModeShelly &&
                             _shellyUseAuth)
                           Padding(
                             padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
@@ -2594,7 +2756,8 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                               ),
                             ),
                           ),
-                        if (_chargerControlMode == AppSettings.chargerControlModeShelly &&
+                        if (_chargerControlMode ==
+                                AppSettings.chargerControlModeShelly &&
                             _shellyUseAuth)
                           Padding(
                             padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
@@ -2608,14 +2771,17 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                               ),
                             ),
                           ),
-                        if (_chargerControlMode == AppSettings.chargerControlModeBle)
+                        if (_chargerControlMode ==
+                            AppSettings.chargerControlModeBle)
                           Padding(
                             padding: const EdgeInsets.symmetric(horizontal: 16),
                             child: Row(
                               children: [
                                 Expanded(
                                   child: OutlinedButton(
-                                    onPressed: _isBleScanning ? null : _scanForChargers,
+                                    onPressed: _isBleScanning
+                                        ? null
+                                        : _scanForChargers,
                                     child: Text(
                                       _isBleScanning ? 'Scanning...' : 'Scan',
                                     ),
@@ -2628,14 +2794,17 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                                         ? null
                                         : _connectToSavedCharger,
                                     child: Text(
-                                      _isBleConnecting ? 'Connecting...' : 'Connect',
+                                      _isBleConnecting
+                                          ? 'Connecting...'
+                                          : 'Connect',
                                     ),
                                   ),
                                 ),
                                 const SizedBox(width: 12),
                                 Expanded(
                                   child: OutlinedButton(
-                                    onPressed: BleChargerService.instance.isConnected
+                                    onPressed:
+                                        BleChargerService.instance.isConnected
                                         ? _disconnectCharger
                                         : null,
                                     child: const Text('Disconnect'),
@@ -2644,7 +2813,8 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                               ],
                             ),
                           ),
-                        if (_chargerControlMode == AppSettings.chargerControlModeBle &&
+                        if (_chargerControlMode ==
+                                AppSettings.chargerControlModeBle &&
                             _chargerScanResults.isNotEmpty)
                           Padding(
                             padding: const EdgeInsets.fromLTRB(8, 12, 8, 8),
@@ -2841,7 +3011,8 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                         });
                       },
                     ),
-                    if (_chargerControlMode == AppSettings.chargerControlModeBle)
+                    if (_chargerControlMode ==
+                        AppSettings.chargerControlModeBle)
                       ExpansionTile(
                         leading: const Icon(
                           Icons.electrical_services,
@@ -2867,20 +3038,19 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
                                 labelStyle: TextStyle(color: Colors.white70),
                               ),
                               initialValue: _chargerRelayPin,
-                              items:
-                                  const ['26', '27', '32', '33']
-                                      .map(
-                                        (pin) => DropdownMenuItem(
-                                          value: pin,
-                                          child: Text(
-                                            'Relay $pin',
-                                            style: const TextStyle(
-                                              color: Colors.white,
-                                            ),
-                                          ),
+                              items: const ['26', '27', '32', '33']
+                                  .map(
+                                    (pin) => DropdownMenuItem(
+                                      value: pin,
+                                      child: Text(
+                                        'Relay $pin',
+                                        style: const TextStyle(
+                                          color: Colors.white,
                                         ),
-                                      )
-                                      .toList(),
+                                      ),
+                                    ),
+                                  )
+                                  .toList(),
                               onChanged: (value) {
                                 if (value == null) {
                                   return;
@@ -3297,10 +3467,7 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
         "Kiosk Provisioning",
         style: TextStyle(color: Colors.white),
       ),
-      subtitle: Text(
-        statusText,
-        style: TextStyle(color: statusColor),
-      ),
+      subtitle: Text(statusText, style: TextStyle(color: statusColor)),
       children: [
         ListTile(
           leading: Icon(
@@ -3345,9 +3512,7 @@ class _SettingsPageState extends State<SettingsPage> with WidgetsBindingObserver
           Icons.assignment_turned_in,
           onTap: () {
             Navigator.of(context).push(
-              MaterialPageRoute(
-                builder: (_) => const KioskProvisioningPage(),
-              ),
+              MaterialPageRoute(builder: (_) => const KioskProvisioningPage()),
             );
           },
         ),

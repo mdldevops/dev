@@ -45,6 +45,8 @@ const unsigned long ETHERNET_RECONNECT_INTERVAL_MS = 15000;
 const unsigned long NETWORK_STATUS_INTERVAL_MS = 5000;
 const unsigned long MDNS_RETRY_INTERVAL_MS = 5000;
 
+const char* PISOCOIN_MDNS_SERVICE_TYPE = "_pisocoin._tcp.local";
+
 // ============================================================
 // PREFERENCES
 // ============================================================
@@ -380,6 +382,8 @@ void startMDNS() {
         Serial.println(
             "[NET] mDNS start failed for " +
             mdnsHostname() +
+            ". result=" +
+            String(beginResult) +
             ". Will retry."
         );
 
@@ -388,7 +392,7 @@ void startMDNS() {
 
     const String serviceName =
         controllerHostname +
-        " HTTP._http";
+        "._pisocoin";
 
     const int serviceResult =
         mdns.addServiceRecord(
@@ -404,6 +408,12 @@ void startMDNS() {
         Serial.println(
             "[NET] mDNS service registration failed for " +
             mdnsHostname() +
+            ". service=" +
+            String(PISOCOIN_MDNS_SERVICE_TYPE) +
+            ":" +
+            String(HTTP_PORT) +
+            " result=" +
+            String(serviceResult) +
             ". Will retry."
         );
 
@@ -413,7 +423,13 @@ void startMDNS() {
     mdnsStarted = true;
 
     Serial.println("[NET] Hostname: " + controllerHostname);
-    Serial.println("[NET] mDNS: " + mdnsHostname());
+    Serial.println("[NET] mDNS hostname: " + mdnsHostname());
+    Serial.println(
+        "[NET] mDNS service: " +
+        String(PISOCOIN_MDNS_SERVICE_TYPE) +
+        ":" +
+        String(HTTP_PORT)
+    );
     Serial.println("[NET] IP: " + Ethernet.localIP().toString());
 }
 
