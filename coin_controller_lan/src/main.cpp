@@ -1,6 +1,8 @@
 #include <Arduino.h>
 #include <ArduinoJson.h>
+#include <ArduinoMDNS.h>
 #include <Ethernet.h>
+#include <EthernetUdp.h>
 #include <Preferences.h>
 #include <SPI.h>
 
@@ -23,12 +25,6 @@ const int W5500_SCK_PIN = 18;
 const int W5500_MISO_PIN = 19;
 const int W5500_MOSI_PIN = 23;
 const int W5500_RESET_PIN = -1;
-
-// Network reset button
-// Button: GPIO 32 ---- BUTTON ---- GND
-const int NETWORK_RESET_PIN = 32;
-const unsigned long NETWORK_RESET_HOLD_MS = 3000;
-const unsigned long NETWORK_RESET_DEBOUNCE_MS = 50;
 
 // Session
 const unsigned long ACCEPTOR_OPEN_DELAY_MS = 100;
@@ -61,9 +57,23 @@ Preferences prefs;
 // ============================================================
 
 byte ethernetMac[6];
-EthernetServer ethernetServer(HTTP_PORT);
+class CompatibleEthernetServer : public EthernetServer {
+public:
+    explicit CompatibleEthernetServer(uint16_t port) : EthernetServer(port) {}
+
+    void begin(uint16_t port = 0) override {
+        (void)port;
+        EthernetServer::begin();
+    }
+};
+
+CompatibleEthernetServer ethernetServer(HTTP_PORT);
+EthernetUDP mdnsUdp;
+MDNS mdns(mdnsUdp);
 
 bool ethernetServerStarted = false;
+bool mdnsStarted = false;
+bool lastEthernetConnected = false;
 
 unsigned long lastEthernetReconnectAt = 0;
 unsigned long lastNetworkStatusAt = 0;
@@ -74,17 +84,6 @@ unsigned long lastNetworkStatusAt = 0;
 
 String controllerId;
 String controllerHostname;
-
-// ============================================================
-// STATIC IP / API NETWORK CONFIGURATION
-// ============================================================
-
-String configuredIp = "";
-String configuredGateway = "";
-String configuredSubnet = "255.255.255.0";
-String configuredDns = "";
-
-bool staticIpEnabled = false;
 
 // ============================================================
 // COIN ACCEPTOR
@@ -131,15 +130,6 @@ struct CoinEvent {
 CoinEvent coinEvents[COIN_EVENT_QUEUE_SIZE];
 
 size_t nextCoinEventSlot = 0;
-
-// ============================================================
-// NETWORK RESET BUTTON
-// ============================================================
-
-bool networkResetButtonPressed = false;
-unsigned long networkResetButtonStartedAt = 0;
-unsigned long networkResetLastChangeAt = 0;
-bool networkResetAlreadyTriggered = false;
 
 // ============================================================
 // CONTROLLER ID
@@ -219,136 +209,23 @@ bool ethernetConnected() {
            Ethernet.localIP() != IPAddress(0, 0, 0, 0);
 }
 
+String mdnsHostname();
+void startMDNS();
+void stopMDNS();
+void maintainMDNS();
+
 // ============================================================
-// STATIC IP / API NETWORK HELPERS
+// DHCP NETWORK HELPERS
 // ============================================================
 
-void loadStaticIpSettings() {
-
-    configuredIp =
-        prefs.getString("static_ip", "");
-
-    configuredGateway =
-        prefs.getString("gateway", "");
-
-    configuredSubnet =
-        prefs.getString(
-            "subnet",
-            "255.255.255.0"
-        );
-
-    configuredDns =
-        prefs.getString("dns", "");
-
-    staticIpEnabled =
-        configuredIp.length() > 0 &&
-        configuredGateway.length() > 0;
-}
-
-bool parseIPAddress(
-    const String& value,
-    IPAddress& address
-) {
-    return address.fromString(value);
-}
-
-bool validateStaticIpSettings(
-    const String& ipValue,
-    const String& gatewayValue,
-    const String& subnetValue,
-    const String& dnsValue
-) {
-
-    if (ipValue.length() == 0) {
-        return true;
-    }
-
-    IPAddress ip;
-    IPAddress gateway;
-    IPAddress subnet;
-    IPAddress dns;
-
-    if (!parseIPAddress(ipValue, ip)) {
-        return false;
-    }
-
-    if (!parseIPAddress(gatewayValue, gateway)) {
-        return false;
-    }
-
-    if (!parseIPAddress(subnetValue, subnet)) {
-        return false;
-    }
-
-    if (dnsValue.length() > 0 &&
-        !parseIPAddress(dnsValue, dns)) {
-        return false;
-    }
-
-    return true;
-}
-
-bool beginEthernetWithSavedConfig() {
+bool beginEthernetDhcp() {
     Ethernet.init(W5500_CS_PIN);
 
-    if (!staticIpEnabled) {
-        Serial.println(
-            "[NET] Static IP disabled. Starting DHCP."
-        );
-        return Ethernet.begin(ethernetMac) == 1;
-    }
-
-    IPAddress ip;
-    IPAddress gateway;
-    IPAddress subnet;
-    IPAddress dns;
-
-    if (!parseIPAddress(configuredIp, ip) ||
-        !parseIPAddress(configuredGateway, gateway) ||
-        !parseIPAddress(configuredSubnet, subnet)) {
-
-        Serial.println(
-            "[NET] Saved static IP configuration is invalid. Using DHCP."
-        );
-
-        staticIpEnabled = false;
-        return Ethernet.begin(ethernetMac) == 1;
-    }
-
-    if (configuredDns.length() == 0 ||
-        !parseIPAddress(configuredDns, dns)) {
-        dns = gateway;
-    }
-
-    Ethernet.begin(
-        ethernetMac,
-        ip,
-        dns,
-        gateway,
-        subnet
-    );
-
     Serial.println(
-        "[NET] Ethernet static IP configured."
+        "[NET] Starting DHCP."
     );
 
-    Serial.println(
-        "[NET] IP: " + Ethernet.localIP().toString()
-    );
-
-    Serial.println(
-        "[NET] Gateway: " + Ethernet.gatewayIP().toString()
-    );
-
-    Serial.println(
-        "[NET] Subnet: " + Ethernet.subnetMask().toString()
-    );
-
-    Serial.println(
-        "[NET] DNS: " + Ethernet.dnsServerIP().toString()
-    );
-
-    return true;
+    return Ethernet.begin(ethernetMac) == 1;
 }
 
 void printEthernetAddress() {
@@ -360,17 +237,6 @@ void printEthernetAddress() {
         "[NET] IP: " + Ethernet.localIP().toString()
     );
 
-    Serial.println(
-        "[NET] Gateway: " + Ethernet.gatewayIP().toString()
-    );
-
-    Serial.println(
-        "[NET] Subnet: " + Ethernet.subnetMask().toString()
-    );
-
-    Serial.println(
-        "[NET] DNS: " + Ethernet.dnsServerIP().toString()
-    );
 }
 
 void resetW5500IfConfigured() {
@@ -402,7 +268,6 @@ void setupEthernetHardware() {
 }
 
 void setupEthernet() {
-    loadStaticIpSettings();
     buildEthernetMac();
     setupEthernetHardware();
 
@@ -418,7 +283,7 @@ void setupEthernet() {
     );
 
     const bool started =
-        beginEthernetWithSavedConfig();
+        beginEthernetDhcp();
 
     if (Ethernet.hardwareStatus() == EthernetNoHardware) {
         Serial.println(
@@ -433,18 +298,19 @@ void setupEthernet() {
         );
     }
 
-    if (!started && !staticIpEnabled) {
+    if (!started) {
         Serial.println(
             "[ETH] DHCP failed. Waiting for link/retry."
         );
         return;
     }
 
-    if (ethernetConnected() || staticIpEnabled) {
+    if (ethernetConnected()) {
         Serial.println(
             "[ETH] Ethernet ready."
         );
         printEthernetAddress();
+        lastEthernetConnected = true;
     }
 }
 
@@ -453,9 +319,10 @@ void maintainEthernet() {
 
     Ethernet.maintain();
 
+    const bool connected = ethernetConnected();
+
     if (
-        !staticIpEnabled &&
-        !ethernetConnected() &&
+        !connected &&
         now - lastEthernetReconnectAt >= ETHERNET_RECONNECT_INTERVAL_MS
     ) {
         lastEthernetReconnectAt = now;
@@ -473,30 +340,65 @@ void maintainEthernet() {
     ) {
         lastNetworkStatusAt = now;
 
-        static bool previousConnected = false;
-        const bool connected = ethernetConnected();
-
-        if (connected != previousConnected) {
+        if (connected != lastEthernetConnected) {
             if (connected) {
                 Serial.println("[NET] Ethernet CONNECTED");
                 printEthernetAddress();
+                startMDNS();
             } else {
                 Serial.println("[NET] Ethernet DISCONNECTED");
+                stopMDNS();
             }
 
-            previousConnected = connected;
+            lastEthernetConnected = connected;
         }
     }
 }
 
 String mdnsHostname() {
-    return "";
+    return controllerHostname + ".local";
 }
 
 void startMDNS() {
+    if (mdnsStarted || !ethernetConnected()) {
+        return;
+    }
+
+    mdns.begin(Ethernet.localIP(), controllerHostname.c_str());
+
+    const String serviceName =
+        controllerHostname +
+        " HTTP._http";
+
+    mdns.addServiceRecord(
+        serviceName.c_str(),
+        HTTP_PORT,
+        MDNSServiceTCP
+    );
+
+    mdnsStarted = true;
+
+    Serial.println("[NET] Hostname: " + controllerHostname);
+    Serial.println("[NET] mDNS: " + mdnsHostname());
+    Serial.println("[NET] IP: " + Ethernet.localIP().toString());
 }
 
 void stopMDNS() {
+    if (!mdnsStarted) {
+        return;
+    }
+
+    mdnsStarted = false;
+
+    Serial.println("[NET] mDNS stopped.");
+}
+
+void maintainMDNS() {
+    if (!mdnsStarted) {
+        return;
+    }
+
+    mdns.run();
 }
 
 // ============================================================
@@ -900,28 +802,11 @@ String statusPayload(
     network["mac"] =
         ethernetMacString();
 
-    network["mdns"] =
-        "";
+    network["mdnsHostname"] =
+        mdnsHostname();
 
     network["httpPort"] =
         HTTP_PORT;
-
-    network["staticIpEnabled"] =
-        staticIpEnabled;
-
-    network["configuredIp"] =
-        staticIpEnabled
-            ? configuredIp
-            : "";
-
-    network["gateway"] =
-        Ethernet.gatewayIP().toString();
-
-    network["subnet"] =
-        Ethernet.subnetMask().toString();
-
-    network["dns"] =
-        Ethernet.dnsServerIP().toString();
 
     network["link"] =
         Ethernet.linkStatus() == LinkON
@@ -2017,7 +1902,7 @@ void startHttpServer() {
     ethernetServerStarted = true;
 
     Serial.println(
-        "[HTTP] LAN REST server listening on port 80."
+        "[HTTP] REST server listening on port 80"
     );
 }
 
@@ -2046,98 +1931,6 @@ void handleHttpServer() {
         }
 
         handleHttpClient(client);
-    }
-}
-
-// ============================================================
-// NETWORK RESET
-// ============================================================
-
-void resetNetworkConfiguration() {
-
-    Serial.println(
-        "[NET] Reset button held. Clearing saved LAN configuration..."
-    );
-
-    prefs.remove("static_ip");
-    prefs.remove("gateway");
-    prefs.remove("subnet");
-    prefs.remove("dns");
-
-    configuredIp = "";
-    configuredGateway = "";
-    configuredSubnet = "255.255.255.0";
-    configuredDns = "";
-    staticIpEnabled = false;
-
-    Serial.println(
-        "[NET] LAN configuration cleared. Restarting..."
-    );
-
-    delay(100);
-
-    ESP.restart();
-}
-
-// ============================================================
-// NETWORK RESET BUTTON
-// ============================================================
-
-void handleNetworkResetButton() {
-
-    const bool pressed =
-        digitalRead(
-            NETWORK_RESET_PIN
-        ) == LOW;
-
-    const unsigned long now =
-        millis();
-
-    if (pressed) {
-
-        if (!networkResetButtonPressed) {
-
-            if (
-                now - networkResetLastChangeAt <
-                NETWORK_RESET_DEBOUNCE_MS
-            ) {
-                return;
-            }
-
-            networkResetButtonPressed = true;
-            networkResetButtonStartedAt = now;
-            networkResetAlreadyTriggered = false;
-            networkResetLastChangeAt = now;
-
-            Serial.println(
-                "[NET] Reset button pressed. Hold for 3 seconds..."
-            );
-
-            return;
-        }
-
-        if (
-            !networkResetAlreadyTriggered &&
-            now - networkResetButtonStartedAt >=
-                NETWORK_RESET_HOLD_MS
-        ) {
-
-            networkResetAlreadyTriggered = true;
-            resetNetworkConfiguration();
-            return;
-        }
-    } else {
-
-        if (networkResetButtonPressed) {
-
-            networkResetButtonPressed = false;
-            networkResetLastChangeAt = now;
-            networkResetAlreadyTriggered = false;
-
-            Serial.println(
-                "[NET] Reset button released."
-            );
-        }
     }
 }
 
@@ -2334,23 +2127,6 @@ void setup() {
     );
 
     // --------------------------------------------------------
-    // Network reset button
-    // --------------------------------------------------------
-
-    pinMode(
-        NETWORK_RESET_PIN,
-        INPUT_PULLUP
-    );
-
-    Serial.println(
-        "[NET] Reset button: GPIO 32"
-    );
-
-    Serial.println(
-        "[NET] Hold for 3 seconds to clear saved LAN configuration."
-    );
-
-    // --------------------------------------------------------
     // Ethernet
     // --------------------------------------------------------
 
@@ -2363,6 +2139,7 @@ void setup() {
     if (ethernetConnected()) {
 
         startHttpServer();
+        startMDNS();
     }
 
     Serial.println(
@@ -2377,25 +2154,9 @@ void setup() {
 
         Serial.println(
             "http://" +
-            Ethernet.localIP().toString() +
+            mdnsHostname() +
             "/api/status"
         );
-
-        Serial.println(
-            "[SYSTEM] API mode: " +
-            String(
-                staticIpEnabled
-                    ? "STATIC IP"
-                    : "DHCP"
-            )
-        );
-
-        if (staticIpEnabled) {
-            Serial.println(
-                "[SYSTEM] Configured API IP: " +
-                configuredIp
-            );
-        }
 
         Serial.println(
             "[SYSTEM] MAC: " +
@@ -2411,17 +2172,11 @@ void setup() {
 void loop() {
 
     // --------------------------------------------------------
-    // IMPORTANT:
-    // Keep the reset button checked continuously.
-    // --------------------------------------------------------
-
-    handleNetworkResetButton();
-
-    // --------------------------------------------------------
     // Network
     // --------------------------------------------------------
 
     maintainEthernet();
+    maintainMDNS();
 
     // Start HTTP server whenever Ethernet comes back.
     if (
