@@ -43,6 +43,7 @@ const unsigned long UNACKED_EVENT_RECOVERY_MS = 300000;
 // Ethernet
 const unsigned long ETHERNET_RECONNECT_INTERVAL_MS = 15000;
 const unsigned long NETWORK_STATUS_INTERVAL_MS = 5000;
+const unsigned long MDNS_RETRY_INTERVAL_MS = 5000;
 
 // ============================================================
 // PREFERENCES
@@ -77,6 +78,7 @@ bool lastEthernetConnected = false;
 
 unsigned long lastEthernetReconnectAt = 0;
 unsigned long lastNetworkStatusAt = 0;
+unsigned long lastMdnsStartAttemptAt = 0;
 
 // ============================================================
 // CONTROLLER ID
@@ -364,17 +366,49 @@ void startMDNS() {
         return;
     }
 
-    mdns.begin(Ethernet.localIP(), controllerHostname.c_str());
+    lastMdnsStartAttemptAt = millis();
+
+    const int beginResult =
+        mdns.begin(
+            Ethernet.localIP(),
+            controllerHostname.c_str()
+        );
+
+    if (beginResult != 1) {
+        mdnsUdp.stop();
+
+        Serial.println(
+            "[NET] mDNS start failed for " +
+            mdnsHostname() +
+            ". Will retry."
+        );
+
+        return;
+    }
 
     const String serviceName =
         controllerHostname +
         " HTTP._http";
 
-    mdns.addServiceRecord(
-        serviceName.c_str(),
-        HTTP_PORT,
-        MDNSServiceTCP
-    );
+    const int serviceResult =
+        mdns.addServiceRecord(
+            serviceName.c_str(),
+            HTTP_PORT,
+            MDNSServiceTCP
+        );
+
+    if (serviceResult != 1) {
+        mdns.removeAllServiceRecords();
+        mdnsUdp.stop();
+
+        Serial.println(
+            "[NET] mDNS service registration failed for " +
+            mdnsHostname() +
+            ". Will retry."
+        );
+
+        return;
+    }
 
     mdnsStarted = true;
 
@@ -385,16 +419,27 @@ void startMDNS() {
 
 void stopMDNS() {
     if (!mdnsStarted) {
+        mdnsUdp.stop();
         return;
     }
 
+    mdns.removeAllServiceRecords();
+    mdnsUdp.stop();
     mdnsStarted = false;
 
     Serial.println("[NET] mDNS stopped.");
 }
 
 void maintainMDNS() {
+    if (!ethernetConnected()) {
+        stopMDNS();
+        return;
+    }
+
     if (!mdnsStarted) {
+        if (millis() - lastMdnsStartAttemptAt >= MDNS_RETRY_INTERVAL_MS) {
+            startMDNS();
+        }
         return;
     }
 
