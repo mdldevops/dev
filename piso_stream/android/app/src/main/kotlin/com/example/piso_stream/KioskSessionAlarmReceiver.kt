@@ -74,18 +74,26 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
                     title = title,
                     body = body
                 )
-                closeLastLaunchedApp(context)
-                returnLauncherToFront(context)
+                returnLauncherToFront(context, alarmSessionId!!)
             }
 
             ACTION_SESSION_EXPIRED -> {
-                handleSessionExpired(context)
+                handleSessionExpired(context, alarmSessionId!!)
             }
         }
     }
 
-    private fun handleSessionExpired(context: Context) {
+    private fun handleSessionExpired(context: Context, sessionId: String) {
         val prefs = context.getSharedPreferences(FLUTTER_PREFS_NAME, Context.MODE_PRIVATE)
+        val activeSessionId = prefs.getString("flutter.session_id", null)
+        if (activeSessionId != sessionId) {
+            Log.w(logTag, "SESSION_EXPIRATION_SKIPPED sessionId=$sessionId activeSessionId=$activeSessionId")
+            return
+        }
+        if (!prefs.edit().remove("flutter.session_id").commit()) {
+            Log.e(logTag, "SESSION_EXPIRATION_SKIPPED unable to claim sessionId=$sessionId")
+            return
+        }
         val currentCustomer = prefs.getString(flutterKey("current_customer_username"), null)
             ?.trim()
             .orEmpty()
@@ -114,6 +122,7 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
                 Intent.FLAG_ACTIVITY_NEW_TASK or
                     Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
             putExtra(MainActivity.EXTRA_SESSION_EXPIRED, true)
+            putExtra(EXTRA_SESSION_ID, sessionId)
             putExtra(MainActivity.EXTRA_FORCE_SCREEN_ON, true)
         }
 
@@ -269,7 +278,7 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
 
     }
 
-    private fun returnLauncherToFront(context: Context) {
+    private fun returnLauncherToFront(context: Context, sessionId: String) {
         val activityManager =
             context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val moved = activityManager?.appTasks?.any { appTask ->
@@ -297,6 +306,7 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
                     Intent.FLAG_ACTIVITY_SINGLE_TOP or
                     Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
             putExtra(MainActivity.EXTRA_ENFORCE_CLOSE_RETURN, true)
+            putExtra(EXTRA_SESSION_ID, sessionId)
             putExtra(MainActivity.EXTRA_FORCE_SCREEN_ON, true)
         }
 

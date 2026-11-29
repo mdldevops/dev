@@ -3009,20 +3009,26 @@ class MainActivity : FlutterActivity() {
     private fun aggressivelyForceStopPackage(targetPackageName: String): Boolean {
         removeTasksForPackage(targetPackageName)
         killBackgroundProcess(targetPackageName)
-        val firstAttempt = runShellCommand("am force-stop $targetPackageName")
-        if (firstAttempt) {
-            return true
-        }
+        return removeTaskForPackage(targetPackageName)
+    }
 
-        Thread.sleep(180L)
-        removeTasksForPackage(targetPackageName)
-        killBackgroundProcess(targetPackageName)
-        val secondAttempt = runShellCommand("am force-stop $targetPackageName")
-        Log.d(
-            logTag,
-            "Aggressive close retry package=$targetPackageName firstAttempt=$firstAttempt secondAttempt=$secondAttempt"
-        )
-        return secondAttempt
+    private fun removeTaskForPackage(targetPackageName: String): Boolean {
+        val activityManager = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
+        var removed = false
+        activityManager.appTasks.forEach { task ->
+            val info = task.taskInfo
+            if (info?.topActivity?.packageName == targetPackageName ||
+                info?.baseActivity?.packageName == targetPackageName
+            ) {
+                try {
+                    task.finishAndRemoveTask()
+                    removed = true
+                } catch (error: Exception) {
+                    Log.w(logTag, "Task removal failed package=$targetPackageName", error)
+                }
+            }
+        }
+        return removed
     }
 
     private fun runShellCommand(command: String): Boolean {
@@ -3030,11 +3036,10 @@ class MainActivity : FlutterActivity() {
             val process = ProcessBuilder("sh", "-c", command)
                 .redirectErrorStream(true)
                 .start()
-            val output = process.inputStream.bufferedReader().use { it.readText() }
-            val exited = process.waitFor(15, TimeUnit.SECONDS)
-            val exitValue = process.exitValue()
-            Log.d(logTag, "Shell command '$command' output: '$output', exited: $exited, exitValue: $exitValue")
-            return exited && exitValue == 0
+            val exited = process.waitFor(3, TimeUnit.SECONDS)
+            if (!exited) process.destroyForcibly()
+            Log.d(logTag, "Shell command completed command=$command exited=$exited")
+            exited && process.exitValue() == 0
         } catch (e: Exception) {
             Log.e(logTag, "Error running shell command '$command': ${e.message}", e)
             return false
