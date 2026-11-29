@@ -158,7 +158,7 @@ class _MenuPageState extends State<MenuPage> {
       prefs.getString(AppSettings.chargerRelayPinKey) ?? '26',
     );
     _restoreSessionExpiryFromPrefs(prefs);
-    _sessionId ??= prefs.getString(AppSettings.sessionIdKey);
+    _sessionId = prefs.getString(AppSettings.sessionIdKey) ?? _sessionId;
     _sessionId ??= const Uuid().v4();
     if (!widget.isOpenTime && _sessionExpiresAt != null) {
       await prefs.setInt(
@@ -319,10 +319,8 @@ class _MenuPageState extends State<MenuPage> {
       );
     }
 
-    if (!_sentTwentySecondWarning &&
-        secondsLeft <= _secondSessionWarningSeconds) {
+    if (!_sentTwentySecondWarning && secondsLeft <= 20) {
       _sentTwentySecondWarning = true;
-      await _returnLauncherToFront();
     }
   }
 

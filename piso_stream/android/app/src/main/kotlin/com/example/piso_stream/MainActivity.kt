@@ -940,6 +940,21 @@ class MainActivity : FlutterActivity() {
             return
         }
 
+        val hasSessionAction = intent?.getBooleanExtra(EXTRA_ENFORCE_CLOSE_RETURN, false) == true ||
+            intent?.getBooleanExtra(EXTRA_SESSION_EXPIRED, false) == true
+        if (hasSessionAction) {
+            val alarmSessionId = intent?.getStringExtra(KioskSessionAlarmReceiver.EXTRA_SESSION_ID)
+            val activeSessionId = getSharedPreferences(flutterPrefsName, Context.MODE_PRIVATE)
+                .getString(sessionIdPrefKey, null)
+            if (alarmSessionId.isNullOrBlank() || alarmSessionId != activeSessionId) {
+                Log.w(logTag, "SESSION_INTENT_STALE sessionId=$alarmSessionId activeSessionId=$activeSessionId")
+                intent?.removeExtra(EXTRA_ENFORCE_CLOSE_RETURN)
+                intent?.removeExtra(EXTRA_SESSION_EXPIRED)
+                intent?.removeExtra(EXTRA_FORCE_SCREEN_ON)
+                return
+            }
+        }
+
         if (isHomeLauncherIntent(intent)) {
             handleHomeLauncherShortcut()
         }
@@ -1767,7 +1782,7 @@ class MainActivity : FlutterActivity() {
             alarmManager.setExactAndAllowWhileIdle(
                 AlarmManager.RTC_WAKEUP,
                 expiresAtMs,
-                buildSessionExpiredLaunchPendingIntent()
+                buildSessionExpiredLaunchPendingIntent(sessionId)
             )
         }
     }
