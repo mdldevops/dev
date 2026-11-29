@@ -49,7 +49,7 @@ class _MenuPageState extends State<MenuPage> {
     'com.example.piso_stream/installed_apps',
   );
   static const int _firstSessionWarningSeconds = 59;
-  static const int _secondSessionWarningSeconds = 10;
+  static const int _secondSessionWarningSeconds = 20;
   static const double _sessionCountdownSpeedMultiplier = 1.3;
 
   Duration _remainingTime = Duration.zero;

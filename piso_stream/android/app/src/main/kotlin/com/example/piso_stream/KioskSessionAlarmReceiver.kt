@@ -38,6 +38,7 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
         private const val FLUTTER_PREFS_NAME = "FlutterSharedPreferences"
         private const val POLICY_PREFS_NAME = "kiosk_policy_prefs"
         private const val LAST_LAUNCHED_APP_KEY = "last_launched_app_package"
+        private val expirationLock = Any()
     }
 
     private val logTag = "PisoStreamKiosk"
@@ -90,8 +91,21 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
             Log.w(logTag, "SESSION_EXPIRATION_SKIPPED sessionId=$sessionId activeSessionId=$activeSessionId")
             return
         }
-        if (!prefs.edit().remove("flutter.session_id").commit()) {
-            Log.e(logTag, "SESSION_EXPIRATION_SKIPPED unable to claim sessionId=$sessionId")
+        val claimed = synchronized(expirationLock) {
+            val latestId = prefs.getString("flutter.session_id", null)
+            val latestExpiry = prefs.getLong("flutter.session_expires_at", 0L)
+            if (latestId != sessionId || latestExpiry > System.currentTimeMillis()) {
+                false
+            } else {
+                prefs.edit()
+                    .remove("flutter.session_id")
+                    .remove("flutter.session_expires_at")
+                    .putBoolean(flutterKey("session_expired_pending"), true)
+                    .commit()
+            }
+        }
+        if (!claimed) {
+            Log.w(logTag, "SESSION_EXPIRATION_SKIPPED sessionId=$sessionId reason=stale_or_extended")
             return
         }
         val currentCustomer = prefs.getString(flutterKey("current_customer_username"), null)
@@ -103,8 +117,7 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
             .orEmpty()
 
         val editor = prefs.edit()
-            .putBoolean(flutterKey("session_expired_pending"), true)
-            .remove(flutterKey("session_expires_at"))
+            .remove(flutterKey("session_id"))
 
         if (currentCustomer.isNotEmpty() && currentRole != "admin") {
             val idleDeadline = System.currentTimeMillis() + 60_000L
@@ -428,21 +441,8 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
 
     private fun aggressivelyForceStopPackage(context: Context, targetPackage: String): Boolean {
         removeTasksForPackage(context, targetPackage)
-        killBackgroundProcess(context, targetPackage)
-        val firstAttempt = runShellCommand("am force-stop $targetPackage")
-        if (firstAttempt) {
-            return true
-        }
-
-        Thread.sleep(180L)
-        removeTasksForPackage(context, targetPackage)
-        killBackgroundProcess(context, targetPackage)
-        val secondAttempt = runShellCommand("am force-stop $targetPackage")
-        Log.d(
-            logTag,
-            "Aggressive close retry package=$targetPackage firstAttempt=$firstAttempt secondAttempt=$secondAttempt"
-        )
-        return secondAttempt
+        Log.i(logTag, "APP_CLOSE_ATTEMPTED package=$targetPackage method=finishAndRemoveTask")
+        return true
     }
 
     private fun removeTasksForPackage(context: Context, targetPackage: String) {
@@ -602,25 +602,8 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
     }
 
     private fun runShellCommand(command: String): Boolean {
-        return try {
-            val process = ProcessBuilder("sh", "-c", command)
-                .redirectErrorStream(true)
-                .start()
-            val output = process.inputStream.bufferedReader().use { it.readText() }
-            process.waitFor()
-            val exitValue = process.exitValue()
-            Log.d(
-                logTag,
-                "Shell command '$command' output: '$output', exitValue=$exitValue"
-            )
-            exitValue == 0
-        } catch (error: Exception) {
-            Log.w(
-                logTag,
-                "Error running shell command '$command': ${error.message}"
-            )
-            false
-        }
+        Log.w(logTag, "Shell execution disabled for receiver command=$command")
+        return false
     }
 
     private fun buildLauncherPendingIntent(context: Context): PendingIntent {
