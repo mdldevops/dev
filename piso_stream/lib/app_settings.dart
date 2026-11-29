@@ -60,6 +60,8 @@ class AppSettings {
   static const String shellyUsernameKey = 'shelly_username';
   static const String shellyPasswordKey = 'shelly_password';
   static const String sessionExpiredPendingKey = 'session_expired_pending';
+  static const String expiredSessionIdKey = 'session_expired_session_id';
+  static const String expiredSessionExpiryKey = 'session_expired_expiry_ms';
   static const String nativeCloseDebugKey = 'native_close_debug';
   static const String defaultGracePeriodLabel = '1 minute';
   static const String defaultStandaloneControllerIp = '192.168.1.3';

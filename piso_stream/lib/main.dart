@@ -325,6 +325,8 @@ class _ArcadeLaunchPageState extends State<ArcadeLaunchPage>
 
     if (didExpire) {
       await prefs.remove(AppSettings.sessionExpiredPendingKey);
+      await prefs.remove(AppSettings.expiredSessionIdKey);
+      await prefs.remove(AppSettings.expiredSessionExpiryKey);
       showExpiredSnackbar = true;
       if (currentCustomer != null &&
           currentCustomer.isNotEmpty &&

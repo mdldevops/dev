@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:math' as math;
-import 'package:uuid/uuid.dart';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -100,7 +99,7 @@ class _MenuPageState extends State<MenuPage> {
         ? null
         : DateTime.now().add(_remainingTime);
     if (!widget.isOpenTime) {
-      _sessionId = const Uuid().v4();
+      _sessionId = _createSessionId();
     }
     _sentOneMinuteWarning =
         _remainingTime.inSeconds < _firstSessionWarningSeconds;
@@ -159,7 +158,7 @@ class _MenuPageState extends State<MenuPage> {
     );
     _restoreSessionExpiryFromPrefs(prefs);
     _sessionId = prefs.getString(AppSettings.sessionIdKey) ?? _sessionId;
-    _sessionId ??= const Uuid().v4();
+    _sessionId ??= _createSessionId();
     if (!widget.isOpenTime && _sessionExpiresAt != null) {
       await prefs.setInt(
         AppSettings.sessionExpiresAtKey,
@@ -260,14 +259,6 @@ class _MenuPageState extends State<MenuPage> {
       return;
     }
 
-    if (_currentCustomerUsername != null) {
-      await CustomerAccountService.saveSession(
-        username: _currentCustomerUsername!,
-        remainingSeconds: 0,
-      );
-      await CustomerAccountService.startIdleDeadline();
-    }
-
     await _cancelSessionWarningNotification();
     await _cancelSessionMonitoring();
     await _markDeviceOffline();
@@ -286,7 +277,7 @@ class _MenuPageState extends State<MenuPage> {
 
       if (_remainingTime <= Duration.zero) {
         timer.cancel();
-        _handleSessionExpired();
+        // Native alarm owns expiration; wait for its persisted pending event.
         return;
       }
 
@@ -335,11 +326,9 @@ class _MenuPageState extends State<MenuPage> {
     final warnOneMinuteAt = expiresAt.subtract(
       const Duration(seconds: _firstSessionWarningSeconds),
     );
-    final warnTwentySecondsAt = expiresAt.subtract(
-      const Duration(seconds: 20),
-    );
+    final warnTwentySecondsAt = expiresAt.subtract(const Duration(seconds: 20));
     final prefs = await SharedPreferences.getInstance();
-    final sessionId = _sessionId ?? const Uuid().v4();
+    final sessionId = _sessionId ?? _createSessionId();
     _sessionId = sessionId;
     await prefs.setInt(
       AppSettings.sessionExpiresAtKey,
@@ -371,6 +360,18 @@ class _MenuPageState extends State<MenuPage> {
     }
   }
 
+  String _createSessionId() {
+    final random = math.Random.secure();
+    final bytes = List<int>.generate(16, (_) => random.nextInt(256));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    final hex = bytes
+        .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
+        .join();
+    return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-'
+        '${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20)}';
+  }
+
   Future<void> _handleResumeChecks() async {
     if (!mounted) {
       return;
@@ -383,24 +384,20 @@ class _MenuPageState extends State<MenuPage> {
     }
 
     final prefs = await SharedPreferences.getInstance();
-    _restoreSessionExpiryFromPrefs(prefs);
-    _refreshRemainingTimeFromClock();
-    if (_remainingTime <= Duration.zero) {
-      await _handleSessionExpired();
-      return;
-    }
-
     final didExpire =
         prefs.getBool(AppSettings.sessionExpiredPendingKey) ?? false;
-    if (!didExpire) {
+    if (didExpire) {
+      await prefs.remove(AppSettings.sessionExpiredPendingKey);
+      await prefs.remove(AppSettings.expiredSessionIdKey);
+      await prefs.remove(AppSettings.expiredSessionExpiryKey);
+      if (mounted) {
+        await _handleSessionExpired();
+      }
       return;
     }
 
-    await prefs.remove(AppSettings.sessionExpiredPendingKey);
-    if (!mounted) {
-      return;
-    }
-    await _handleSessionExpired();
+    _restoreSessionExpiryFromPrefs(prefs);
+    _refreshRemainingTimeFromClock();
   }
 
   Future<void> _refreshChargingMonitor() async {

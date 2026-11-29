@@ -21,6 +21,7 @@ import androidx.core.app.NotificationManagerCompat
 import android.util.Log
 import java.io.File
 import java.util.LinkedHashSet
+import java.util.concurrent.Executors
 
 class KioskSessionAlarmReceiver : BroadcastReceiver() {
     companion object {
@@ -31,14 +32,21 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
         const val EXTRA_TITLE = "title"
         const val EXTRA_BODY = "body"
         const val EXTRA_SESSION_ID = "session_id"
+        const val EXTRA_SESSION_EXPIRY_MS = "session_expiry_ms"
+        const val EXTRA_ALARM_ACTION = "alarm_action"
+        const val EXPIRED_SESSION_ID_KEY = "flutter.session_expired_session_id"
+        const val EXPIRED_SESSION_EXPIRY_KEY = "flutter.session_expired_expiry_ms"
         const val SESSION_ALERT_CHANNEL_ID = "session_alerts"
         const val SESSION_ALERT_NOTIFICATION_ID = 3101
         const val SESSION_EXPIRED_CHANNEL_ID = "session_expired_alerts"
         const val SESSION_EXPIRED_NOTIFICATION_ID = 3106
+        const val SESSION_WARN_ONE_MINUTE_REQUEST_CODE = 3102
+        const val SESSION_WARN_TWENTY_SECONDS_REQUEST_CODE = 3103
+        const val SESSION_EXPIRED_REQUEST_CODE = 3104
         private const val FLUTTER_PREFS_NAME = "FlutterSharedPreferences"
         private const val POLICY_PREFS_NAME = "kiosk_policy_prefs"
         private const val LAST_LAUNCHED_APP_KEY = "last_launched_app_package"
-        private val expirationLock = Any()
+        private val receiverExecutor = Executors.newSingleThreadExecutor()
     }
 
     private val logTag = "PisoStreamKiosk"
@@ -47,8 +55,12 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
         val alarmSessionId = intent.getStringExtra(EXTRA_SESSION_ID)
         val prefs = context.getSharedPreferences(FLUTTER_PREFS_NAME, Context.MODE_PRIVATE)
         val activeSessionId = prefs.getString("flutter.session_id", null)
-        if (alarmSessionId.isNullOrBlank() || alarmSessionId != activeSessionId) {
-            Log.w(logTag, "SESSION_ALARM_STALE action=${intent.action} alarmSessionId=$alarmSessionId activeSessionId=$activeSessionId")
+        val alarmExpiry = intent.getLongExtra(EXTRA_SESSION_EXPIRY_MS, -1L)
+        val activeExpiry = prefs.getLong("flutter.session_expires_at", 0L)
+        if (alarmSessionId.isNullOrBlank() || alarmSessionId != activeSessionId ||
+            alarmExpiry <= 0L || alarmExpiry != activeExpiry
+        ) {
+            Log.w(logTag, "SESSION_ALARM_STALE action=${intent.action} sessionId=$alarmSessionId activeSessionId=$activeSessionId alarmExpiry=$alarmExpiry activeExpiry=$activeExpiry")
             return
         }
         if (context.getSystemService(UserManager::class.java)?.isUserUnlocked != true) {
@@ -56,7 +68,7 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
             return
         }
 
-        when (intent.action) {
+        when (intent.getStringExtra(EXTRA_ALARM_ACTION) ?: intent.action) {
             ACTION_WARN_ONE_MINUTE -> {
                 showWarningNotification(
                     context = context,
@@ -75,37 +87,29 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
                     title = title,
                     body = body
                 )
-                returnLauncherToFront(context, alarmSessionId!!)
+                returnLauncherToFront(context, alarmSessionId!!, alarmExpiry)
             }
 
             ACTION_SESSION_EXPIRED -> {
-                handleSessionExpired(context, alarmSessionId!!)
+                val pending = goAsync()
+                receiverExecutor.execute {
+                    try {
+                        handleSessionExpired(context, alarmSessionId!!, alarmExpiry)
+                    } finally {
+                        pending.finish()
+                    }
+                }
             }
         }
     }
 
-    private fun handleSessionExpired(context: Context, sessionId: String) {
+    private fun handleSessionExpired(context: Context, sessionId: String, alarmExpiry: Long) {
         val prefs = context.getSharedPreferences(FLUTTER_PREFS_NAME, Context.MODE_PRIVATE)
-        val activeSessionId = prefs.getString("flutter.session_id", null)
-        if (activeSessionId != sessionId) {
-            Log.w(logTag, "SESSION_EXPIRATION_SKIPPED sessionId=$sessionId activeSessionId=$activeSessionId")
-            return
-        }
-        val claimed = synchronized(expirationLock) {
-            val latestId = prefs.getString("flutter.session_id", null)
-            val latestExpiry = prefs.getLong("flutter.session_expires_at", 0L)
-            if (latestId != sessionId || latestExpiry > System.currentTimeMillis()) {
-                false
-            } else {
-                prefs.edit()
-                    .remove("flutter.session_id")
-                    .remove("flutter.session_expires_at")
-                    .putBoolean(flutterKey("session_expired_pending"), true)
-                    .commit()
-            }
-        }
-        if (!claimed) {
-            Log.w(logTag, "SESSION_EXPIRATION_SKIPPED sessionId=$sessionId reason=stale_or_extended")
+        val latestId = prefs.getString("flutter.session_id", null)
+        val latestExpiry = prefs.getLong("flutter.session_expires_at", 0L)
+        val now = System.currentTimeMillis()
+        if (latestId != sessionId || latestExpiry != alarmExpiry || latestExpiry > now) {
+            Log.w(logTag, "SESSION_EXPIRATION_SKIPPED sessionId=$sessionId activeSessionId=$latestId alarmExpiry=$alarmExpiry activeExpiry=$latestExpiry now=$now")
             return
         }
         val currentCustomer = prefs.getString(flutterKey("current_customer_username"), null)
@@ -117,7 +121,11 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
             .orEmpty()
 
         val editor = prefs.edit()
-            .remove(flutterKey("session_id"))
+            .remove("flutter.session_id")
+            .remove("flutter.session_expires_at")
+            .putBoolean(flutterKey("session_expired_pending"), true)
+            .putString(EXPIRED_SESSION_ID_KEY, sessionId)
+            .putLong(EXPIRED_SESSION_EXPIRY_KEY, alarmExpiry)
 
         if (currentCustomer.isNotEmpty() && currentRole != "admin") {
             val idleDeadline = System.currentTimeMillis() + 60_000L
@@ -127,7 +135,13 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
         } else {
             editor.remove(flutterKey("customer_idle_deadline"))
         }
-        editor.apply()
+        if (!editor.commit()) {
+            Log.e(logTag, "SESSION_EXPIRATION_CLAIM_FAILED sessionId=$sessionId expiry=$alarmExpiry")
+            return
+        }
+        Log.i(logTag, "SESSION_EXPIRATION_CLAIMED sessionId=$sessionId expiry=$alarmExpiry")
+
+        cancelSessionAlarms(context, sessionId)
 
         closeLastLaunchedApp(context)
         val launchIntent = Intent(context, MainActivity::class.java).apply {
@@ -136,17 +150,46 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
                     Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
             putExtra(MainActivity.EXTRA_SESSION_EXPIRED, true)
             putExtra(EXTRA_SESSION_ID, sessionId)
+            putExtra(EXTRA_SESSION_EXPIRY_MS, alarmExpiry)
             putExtra(MainActivity.EXTRA_FORCE_SCREEN_ON, true)
         }
 
         try {
             context.startActivity(launchIntent)
-        } catch (_: Exception) {
+            Log.i(logTag, "SESSION_EXPIRATION_LAUNCH_SENT sessionId=$sessionId")
+        } catch (error: Exception) {
+            Log.e(logTag, "SESSION_EXPIRATION_LAUNCH_FAILED sessionId=$sessionId", error)
         }
 
         showExpiredNotification(context)
         NotificationManagerCompat.from(context).cancel(SESSION_ALERT_NOTIFICATION_ID)
 
+    }
+
+    private fun cancelSessionAlarms(context: Context, sessionId: String) {
+        val alarmManager = context.getSystemService(android.app.AlarmManager::class.java)
+            ?: return
+        val alarms = listOf(
+            ACTION_WARN_ONE_MINUTE to SESSION_WARN_ONE_MINUTE_REQUEST_CODE,
+            ACTION_WARN_TWENTY_SECONDS to SESSION_WARN_TWENTY_SECONDS_REQUEST_CODE,
+            ACTION_SESSION_EXPIRED to SESSION_EXPIRED_REQUEST_CODE
+        )
+        alarms.forEach { (action, requestCode) ->
+            val alarmIntent = Intent(context, KioskSessionAlarmReceiver::class.java).apply {
+                this.action = "$action.$sessionId"
+                putExtra(EXTRA_ALARM_ACTION, action)
+                putExtra(EXTRA_SESSION_ID, sessionId)
+            }
+            val pendingIntent = PendingIntent.getBroadcast(
+                context,
+                requestCode,
+                alarmIntent,
+                PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+            ) ?: return@forEach
+            alarmManager.cancel(pendingIntent)
+            pendingIntent.cancel()
+        }
+        Log.d(logTag, "SESSION_ALARMS_CANCELLED sessionId=$sessionId")
     }
 
     private fun showExpiredNotification(context: Context) {
@@ -291,7 +334,7 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
 
     }
 
-    private fun returnLauncherToFront(context: Context, sessionId: String) {
+    private fun returnLauncherToFront(context: Context, sessionId: String, expiryMs: Long) {
         val activityManager =
             context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val moved = activityManager?.appTasks?.any { appTask ->
@@ -320,6 +363,7 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
                     Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
             putExtra(MainActivity.EXTRA_ENFORCE_CLOSE_RETURN, true)
             putExtra(EXTRA_SESSION_ID, sessionId)
+            putExtra(EXTRA_SESSION_EXPIRY_MS, expiryMs)
             putExtra(MainActivity.EXTRA_FORCE_SCREEN_ON, true)
         }
 
@@ -357,9 +401,9 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
         val closeResults = targetPackages.map { targetPackage ->
             val suspendedByPolicy = temporarilySuspendAndRestorePackage(context, targetPackage)
             val hiddenByPolicy = temporarilyHideAndRestorePackage(context, targetPackage)
-            val forceStopped = aggressivelyForceStopPackage(context, targetPackage)
-            closeApplied = closeApplied || suspendedByPolicy || hiddenByPolicy || forceStopped
-            "$targetPackage[suspend=$suspendedByPolicy hide=$hiddenByPolicy force=$forceStopped]"
+            val taskRemoved = removeTaskForPackage(context, targetPackage)
+            closeApplied = closeApplied || suspendedByPolicy || hiddenByPolicy || taskRemoved
+            "$targetPackage[suspend=$suspendedByPolicy hide=$hiddenByPolicy taskRemoved=$taskRemoved]"
         }
         val debugSummary =
             "pkgs=${closeResults.joinToString(",")} revoke=$revokedFromLockTask"
@@ -369,8 +413,7 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
             .putString(flutterKey("native_close_debug"), debugSummary)
             .apply()
 
-        Log.d("KioskSessionAlarmReceiver", "closeLastLaunchedApp $debugSummary")
-        Log.d(logTag, "closeLastLaunchedApp $debugSummary")
+        Log.d(logTag, "APP_CLOSE_RESULT policyApplied=$closeApplied $debugSummary")
 
         if (closeApplied) {
             prefs.edit().remove(LAST_LAUNCHED_APP_KEY).apply()
@@ -439,15 +482,16 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
         }
     }
 
-    private fun aggressivelyForceStopPackage(context: Context, targetPackage: String): Boolean {
-        removeTasksForPackage(context, targetPackage)
-        Log.i(logTag, "APP_CLOSE_ATTEMPTED package=$targetPackage method=finishAndRemoveTask")
-        return true
+    private fun removeTaskForPackage(context: Context, targetPackage: String): Boolean {
+        val removed = removeTasksForPackage(context, targetPackage)
+        Log.i(logTag, "APP_TASK_REMOVAL package=$targetPackage removed=$removed")
+        return removed
     }
 
-    private fun removeTasksForPackage(context: Context, targetPackage: String) {
+    private fun removeTasksForPackage(context: Context, targetPackage: String): Boolean {
         val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-            ?: return
+            ?: return false
+        var removed = false
 
         activityManager.appTasks.forEach { task ->
             val topPackage = task.taskInfo?.topActivity?.packageName
@@ -455,23 +499,14 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
             if (topPackage == targetPackage || basePackage == targetPackage) {
                 try {
                     task.finishAndRemoveTask()
+                    removed = true
                     Log.d(logTag, "Removed app task for $targetPackage")
                 } catch (error: Exception) {
                     Log.w(logTag, "Unable to remove app task for $targetPackage", error)
                 }
             }
         }
-    }
-
-    private fun killBackgroundProcess(context: Context, targetPackage: String) {
-        val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-            ?: return
-        try {
-            activityManager.killBackgroundProcesses(targetPackage)
-            Log.d(logTag, "Requested background kill for $targetPackage")
-        } catch (error: Exception) {
-            Log.w(logTag, "Unable to kill background process for $targetPackage", error)
-        }
+        return removed
     }
 
     private fun resolveCurrentOpenAppPackage(
@@ -532,7 +567,7 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
                 logTag,
                 "temporarilyHideAndRestorePackage package=$targetPackage hidden=$hidden restored=$restored"
             )
-            hidden || restored
+            hidden
         } catch (error: Exception) {
             Log.w(
                 logTag,
@@ -559,11 +594,15 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
         }
 
         return try {
-            devicePolicyManager.setPackagesSuspended(
+            val failedPackages = devicePolicyManager.setPackagesSuspended(
                 adminComponent,
                 arrayOf(targetPackage),
                 true
             )
+            if (failedPackages.isNotEmpty()) {
+                Log.w(logTag, "Package suspend failed package=$targetPackage failures=${failedPackages.joinToString()}")
+                return false
+            }
 
             Handler(Looper.getMainLooper()).postDelayed(
                 {
@@ -599,11 +638,6 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
             )
             false
         }
-    }
-
-    private fun runShellCommand(command: String): Boolean {
-        Log.w(logTag, "Shell execution disabled for receiver command=$command")
-        return false
     }
 
     private fun buildLauncherPendingIntent(context: Context): PendingIntent {
