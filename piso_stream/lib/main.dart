@@ -204,17 +204,20 @@ class _ArcadeLaunchPageState extends State<ArcadeLaunchPage>
   }
 
   void _observeAppServices() {
-    _deepFreezeResetSubscription =
-        DeepFreezeResetService.instance.remainingChanges.listen((remaining) {
-      if (!mounted) {
-        return;
-      }
-      setState(() {
-        _pendingResetRemaining = remaining;
-      });
-    });
-    _deviceLockSubscription =
-        DeviceLockService.instance.snapshots.listen((snapshot) {
+    _deepFreezeResetSubscription = DeepFreezeResetService
+        .instance
+        .remainingChanges
+        .listen((remaining) {
+          if (!mounted) {
+            return;
+          }
+          setState(() {
+            _pendingResetRemaining = remaining;
+          });
+        });
+    _deviceLockSubscription = DeviceLockService.instance.snapshots.listen((
+      snapshot,
+    ) {
       if (!mounted) {
         return;
       }
@@ -1004,25 +1007,24 @@ class _TopStatusBar extends StatelessWidget {
   Widget build(BuildContext context) {
     return DeviceStatusBar(
       trailingPrefix: [
-        if (showLoginAction)
-          IconButton(
-            icon: Icon(
-              isAdminLoggedIn ? Icons.logout : Icons.login,
-              color: isAdminLoggedIn ? Colors.orangeAccent : Colors.white70,
-              size: 20,
-            ),
-            onPressed: onLoginTap,
-          ),
+        // if (showLoginAction)
+        //  IconButton(
+        //    icon: Icon(
+        //      isAdminLoggedIn ? Icons.logout : Icons.login,
+        //      color: isAdminLoggedIn ? Colors.orangeAccent : Colors.white70,
+        //      size: 20,
+        //    ),
+        //    onPressed: onLoginTap,
+        //  ),
         if (showLoginAction) const SizedBox(width: 8),
-        if (showLoginAction)
-          IconButton(
-            icon: const Icon(
-              Icons.admin_panel_settings,
-              color: Colors.tealAccent,
-              size: 20,
-            ),
-            onPressed: onAdminTap,
+        IconButton(
+          icon: const Icon(
+            Icons.admin_panel_settings,
+            color: Colors.tealAccent,
+            size: 20,
           ),
+          onPressed: onAdminTap,
+        ),
         if (showLoginAction) const SizedBox(width: 8),
       ],
     );

@@ -196,9 +196,24 @@ class MainActivity : FlutterActivity() {
         }
     }
     private var batteryReceiverRegistered = false
+    private var credentialStartupInitialized = false
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
+    private fun isUserUnlockedForCredentialStorage(): Boolean {
+        return getSystemService(UserManager::class.java)?.isUserUnlocked == true
+    }
+
+    private fun initializeAfterUserUnlock(source: String) {
+        if (!isUserUnlockedForCredentialStorage()) {
+            Log.d(logTag, "Deferring credential startup: user locked. source=$source")
+            return
+        }
+        if (credentialStartupInitialized) {
+            Log.d(logTag, "Credential startup already initialized. source=$source")
+            return
+        }
+
+        credentialStartupInitialized = true
+        Log.d(logTag, "Initializing launcher after user unlock. source=$source")
         ChargingMonitorReceiver.scheduleNext(this, 5000L)
         ChargingMonitorService.start(this)
         registerBatteryStateReceiver()
@@ -214,10 +229,24 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        Log.d(logTag, "MainActivity onCreate. userUnlocked=${isUserUnlockedForCredentialStorage()}")
+        initializeAfterUserUnlock("onCreate")
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handleLaunchIntent(intent)
+        if (isUserUnlockedForCredentialStorage()) {
+            val wasInitialized = credentialStartupInitialized
+            initializeAfterUserUnlock("onNewIntent")
+            if (wasInitialized) {
+                handleLaunchIntent(intent)
+            }
+        } else {
+            Log.d(logTag, "Ignoring launch intent until user unlock")
+        }
     }
 
     override fun onDestroy() {
@@ -353,6 +382,10 @@ class MainActivity : FlutterActivity() {
                         } else {
                             resolveMdnsHost(hostname, serviceType, result)
                         }
+                    }
+                    "discoverPisoCoinControllers" -> {
+                        val timeoutMs = call.argument<Int>("timeoutMs") ?: 5000
+                        discoverPisoCoinControllers(timeoutMs.toLong(), result)
                     }
                     "resetWhitelistedApps" -> {
                         val packageNames = call.argument<List<String>>("packageNames").orEmpty()
@@ -510,6 +543,11 @@ class MainActivity : FlutterActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (!isUserUnlockedForCredentialStorage()) {
+            Log.d(logTag, "Skipping onResume credential work: user locked")
+            return
+        }
+        initializeAfterUserUnlock("onResume")
         stopRemainingTimeOverlay()
         ChargingMonitorService.start(this)
         ChargingMonitorReceiver.triggerRefresh(this, resetDecisionCache = false)
@@ -642,7 +680,9 @@ class MainActivity : FlutterActivity() {
             override fun onServiceFound(serviceInfo: NsdServiceInfo) {
                 val discoveredName = serviceInfo.serviceName
                 val normalizedDiscoveredName =
-                    discoveredName.removeSuffix(".local")
+                    discoveredName
+                        .removeSuffix(".local")
+                        .substringBefore("._")
                 if (normalizedDiscoveredName.equals(serviceName, ignoreCase = true)) {
                     Log.d(logTag, "mDNS service found: $discoveredName")
                     try {
@@ -698,7 +738,205 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun discoverPisoCoinControllers(
+        timeoutMs: Long,
+        result: MethodChannel.Result
+    ) {
+        val serviceType = "_pisocoin._tcp."
+        val nsdManager = getSystemService(Context.NSD_SERVICE) as? NsdManager
+        if (nsdManager == null) {
+            result.error("NSD_UNAVAILABLE", "Android NSD service is unavailable.", null)
+            return
+        }
+
+        val wifiManager =
+            applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        val multicastLock = wifiManager?.createMulticastLock("piso_stream_pisocoin_scan")?.apply {
+            setReferenceCounted(false)
+            try {
+                acquire()
+            } catch (error: Exception) {
+                Log.w(logTag, "Unable to acquire multicast lock for PisoCoin scan", error)
+            }
+        }
+
+        val completed = AtomicBoolean(false)
+        val resolving = AtomicBoolean(false)
+        val mdnsHandler = Handler(Looper.getMainLooper())
+        val discovered = linkedMapOf<String, MutableMap<String, Any>>()
+        val pendingServices = ArrayDeque<NsdServiceInfo>()
+        var discoveryStarted = false
+        var discoveryListener: NsdManager.DiscoveryListener? = null
+        lateinit var timeoutRunnable: Runnable
+
+        fun normalizeHostname(rawHostname: String?): String {
+            var hostname = rawHostname?.trim().orEmpty()
+            while (hostname.endsWith(".")) {
+                hostname = hostname.dropLast(1)
+            }
+            return hostname
+        }
+
+        fun isPisoCoinHostname(hostname: String): Boolean {
+            val lower = hostname.lowercase()
+            return lower.startsWith("pisocoin-") && lower.endsWith(".local")
+        }
+
+        fun releaseResources() {
+            if (discoveryStarted) {
+                try {
+                    discoveryListener?.let(nsdManager::stopServiceDiscovery)
+                } catch (_: Exception) {
+                }
+            }
+            try {
+                if (multicastLock?.isHeld == true) {
+                    multicastLock.release()
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        fun completeSuccess() {
+            if (!completed.compareAndSet(false, true)) {
+                return
+            }
+            mdnsHandler.removeCallbacks(timeoutRunnable)
+            releaseResources()
+            runOnUiThread {
+                result.success(discovered.values.toList())
+            }
+        }
+
+        fun completeError(code: String, message: String) {
+            if (!completed.compareAndSet(false, true)) {
+                return
+            }
+            mdnsHandler.removeCallbacks(timeoutRunnable)
+            releaseResources()
+            runOnUiThread {
+                result.error(code, message, null)
+            }
+        }
+
+        fun storeResolvedService(serviceInfo: NsdServiceInfo) {
+            val hostAddress = serviceInfo.host?.hostAddress
+            val candidateHostnames = listOf(
+                serviceInfo.host?.canonicalHostName,
+                serviceInfo.host?.hostName,
+                serviceInfo.serviceName.takeIf { it.startsWith("pisocoin-", ignoreCase = true) }
+                    ?.let { "$it.local" }
+            )
+
+            val hostname = candidateHostnames
+                .map(::normalizeHostname)
+                .firstOrNull(::isPisoCoinHostname)
+                ?: return
+
+            discovered[hostname.lowercase()] = mutableMapOf<String, Any>(
+                "hostname" to hostname,
+                "port" to serviceInfo.port
+            ).apply {
+                if (!hostAddress.isNullOrBlank()) {
+                    put("ipAddress", hostAddress)
+                }
+            }
+        }
+
+        fun resolveNext() {
+            if (completed.get() || resolving.get()) {
+                return
+            }
+
+            val nextService = pendingServices.removeFirstOrNull() ?: return
+            resolving.set(true)
+
+            val resolveListener = object : NsdManager.ResolveListener {
+                override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                    Log.w(logTag, "PisoCoin service resolve failed. error=$errorCode")
+                    resolving.set(false)
+                    mdnsHandler.post { resolveNext() }
+                }
+
+                override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
+                    storeResolvedService(serviceInfo)
+                    resolving.set(false)
+                    mdnsHandler.post { resolveNext() }
+                }
+            }
+
+            try {
+                nsdManager.resolveService(nextService, resolveListener)
+            } catch (error: Exception) {
+                Log.w(logTag, "Unable to resolve PisoCoin service", error)
+                resolving.set(false)
+                mdnsHandler.post { resolveNext() }
+            }
+        }
+
+        timeoutRunnable = Runnable {
+            completeSuccess()
+        }
+
+        discoveryListener = object : NsdManager.DiscoveryListener {
+            override fun onDiscoveryStarted(regType: String) {
+                discoveryStarted = true
+                Log.d(logTag, "PisoCoin mDNS discovery started.")
+            }
+
+            override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                if (serviceInfo.serviceType != serviceType) {
+                    return
+                }
+                Log.d(logTag, "PisoCoin service found: ${serviceInfo.serviceName}")
+                pendingServices.add(serviceInfo)
+                resolveNext()
+            }
+
+            override fun onServiceLost(serviceInfo: NsdServiceInfo) {
+            }
+
+            override fun onDiscoveryStopped(serviceType: String) {
+                discoveryStarted = false
+            }
+
+            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                completeError(
+                    "MDNS_DISCOVERY_FAILED",
+                    "Unable to start PisoCoin discovery. Android NSD error: $errorCode"
+                )
+            }
+
+            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
+                Log.w(logTag, "Unable to stop PisoCoin discovery. Android NSD error: $errorCode")
+            }
+        }
+
+        mdnsHandler.postDelayed(timeoutRunnable, timeoutMs.coerceIn(1000L, 10000L))
+        try {
+            val listener = discoveryListener ?: run {
+                completeError("MDNS_DISCOVERY_FAILED", "Unable to prepare PisoCoin discovery.")
+                return
+            }
+            nsdManager.discoverServices(
+                serviceType,
+                NsdManager.PROTOCOL_DNS_SD,
+                listener
+            )
+        } catch (error: Exception) {
+            completeError(
+                "MDNS_DISCOVERY_FAILED",
+                error.message ?: "Unable to start PisoCoin discovery."
+            )
+        }
+    }
+
     private fun handleLaunchIntent(intent: Intent?) {
+        if (!isUserUnlockedForCredentialStorage()) {
+            Log.d(logTag, "Skipping launch intent handling: user locked")
+            return
+        }
+
         if (isHomeLauncherIntent(intent)) {
             handleHomeLauncherShortcut()
         }
@@ -793,13 +1031,13 @@ class MainActivity : FlutterActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && isKioskModeEnabled()) {
+        if (hasFocus && isUserUnlockedForCredentialStorage() && isKioskModeEnabled()) {
             applyImmersiveMode()
         }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (isKioskModeEnabled() &&
+        if (isUserUnlockedForCredentialStorage() && isKioskModeEnabled() &&
             (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
             event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN ||
             event.keyCode == KeyEvent.KEYCODE_VOLUME_MUTE)
@@ -812,6 +1050,10 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun enterKioskMode() {
+        if (!isUserUnlockedForCredentialStorage()) {
+            Log.d(logTag, "Skipping kiosk mode entry: user locked")
+            return
+        }
         if (!isKioskModeEnabled()) {
             disableKioskModeSafely()
             return
@@ -850,6 +1092,10 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun setKioskModeEnabled(enabled: Boolean) {
+        if (!isUserUnlockedForCredentialStorage()) {
+            Log.d(logTag, "Ignoring kiosk mode change: user locked")
+            return
+        }
         getSharedPreferences(flutterPrefsName, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(kioskModeEnabledPrefKey, enabled)
@@ -1024,6 +1270,10 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun applyHardKioskPolicies() {
+        if (!isUserUnlockedForCredentialStorage()) {
+            Log.d(logTag, "Skipping kiosk policy application: user locked")
+            return
+        }
         if (!isDeviceOwnerApp()) {
             return
         }
@@ -1639,6 +1889,10 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun closeCurrentOpenAppBeforeReturn() {
+        if (!isUserUnlockedForCredentialStorage()) {
+            Log.d(logTag, "Skipping close-current-app request: user locked")
+            return
+        }
         val prefs = getSharedPreferences(policyPrefsName, Context.MODE_PRIVATE)
         val fallbackPackage = prefs.getString(lastLaunchedAppKey, null)
             ?.trim()
@@ -1970,6 +2224,10 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun applySavedAudioVolumePreference() {
+        if (!isUserUnlockedForCredentialStorage()) {
+            Log.d(logTag, "Skipping saved audio volume: user locked")
+            return
+        }
         val prefs = getSharedPreferences(flutterPrefsName, Context.MODE_PRIVATE)
         val rawValue = prefs.all[userAudioVolumePrefKey] ?: prefs.all[audioVolumePrefKey]
         val savedVolume = when (rawValue) {
@@ -2170,6 +2428,10 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun startRemainingTimeOverlayIfPermitted() {
+        if (!isUserUnlockedForCredentialStorage()) {
+            Log.d(logTag, "Skipping remaining time overlay: user locked")
+            return
+        }
         val expiresAtMs = getSharedPreferences(flutterPrefsName, Context.MODE_PRIVATE)
             .getLong(sessionExpiresAtPrefKey, 0L)
         val displayRemainingMs =
@@ -2376,6 +2638,10 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun setAppUpdatesAllowed(allowed: Boolean, reapplyPolicies: Boolean = true) {
+        if (!isUserUnlockedForCredentialStorage()) {
+            Log.d(logTag, "Ignoring app update setting change: user locked")
+            return
+        }
         getSharedPreferences(policyPrefsName, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(allowAppUpdatesKey, allowed)
@@ -2393,16 +2659,25 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun isAppUpdatesAllowed(): Boolean {
+        if (!isUserUnlockedForCredentialStorage()) {
+            return false
+        }
         return getSharedPreferences(policyPrefsName, Context.MODE_PRIVATE)
             .getBoolean(allowAppUpdatesKey, false)
     }
 
     private fun isKioskModeEnabled(): Boolean {
+        if (!isUserUnlockedForCredentialStorage()) {
+            return true
+        }
         return getSharedPreferences(flutterPrefsName, Context.MODE_PRIVATE)
             .getBoolean(kioskModeEnabledPrefKey, true)
     }
 
     private fun getCurrentCustomerRole(): String? {
+        if (!isUserUnlockedForCredentialStorage()) {
+            return null
+        }
         return getSharedPreferences(flutterPrefsName, Context.MODE_PRIVATE)
             .getString(currentCustomerRolePrefKey, null)
             ?.trim()
@@ -2438,6 +2713,9 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun hasActiveSessionShortcutTarget(): Boolean {
+        if (!isUserUnlockedForCredentialStorage()) {
+            return false
+        }
         if (isAdminSessionActive()) {
             return true
         }
@@ -2449,6 +2727,9 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun isFinalCountdownLaunchLocked(): Boolean {
+        if (!isUserUnlockedForCredentialStorage()) {
+            return false
+        }
         if (isAdminSessionActive()) {
             return false
         }

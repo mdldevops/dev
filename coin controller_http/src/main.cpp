@@ -42,8 +42,8 @@ const unsigned long NETWORK_STATUS_INTERVAL_MS = 5000;
 
 // WiFi credentials
 // Replace these with your actual WiFi network credentials.
-const char* WIFI_SSID = "Noah Tyler Tab Zone";
-const char* WIFI_PASSWORD = "Viking@2026";
+const char* WIFI_SSID = "Obi-Wan Kenobi-Fi";
+const char* WIFI_PASSWORD = "p@$$w()rd@2027";
 
 // ============================================================
 // PREFERENCES
@@ -76,10 +76,10 @@ String controllerHostname;
 // STATIC IP / API NETWORK CONFIGURATION
 // ============================================================
 
-String configuredIp = "192.168.1.100";
-String configuredGateway = "192.168.1.1";
+String configuredIp = "192.168.0.6";
+String configuredGateway = "192.168.0.1";
 String configuredSubnet = "255.255.255.0";
-String configuredDns = "192.168.1.1";
+String configuredDns = "192.168.0.1";
 
 bool staticIpEnabled = false;
 
@@ -194,11 +194,13 @@ bool wifiConnected() {
 
 void loadStaticIpSettings() {
 
+    const bool hasSavedStaticIp = prefs.isKey("static_ip");
+
     configuredIp =
-        prefs.getString("static_ip", "");
+        prefs.getString("static_ip", configuredIp);
 
     configuredGateway =
-        prefs.getString("gateway", "");
+        prefs.getString("gateway", configuredGateway);
 
     configuredSubnet =
         prefs.getString(
@@ -212,6 +214,13 @@ void loadStaticIpSettings() {
     staticIpEnabled =
         configuredIp.length() > 0 &&
         configuredGateway.length() > 0;
+
+    if (staticIpEnabled) {
+        Serial.println(
+            String("[NET] Static IP source: ") +
+            (hasSavedStaticIp ? "saved WiFiManager configuration." : "firmware default.")
+        );
+    }
 }
 
 bool parseIPAddress(
@@ -255,6 +264,40 @@ bool validateStaticIpSettings(
     }
 
     return true;
+}
+
+bool applySavedStaticIpToStation() {
+
+    if (!staticIpEnabled) {
+        return false;
+    }
+
+    IPAddress ip;
+    IPAddress gateway;
+    IPAddress subnet;
+    IPAddress dns;
+
+    if (!parseIPAddress(configuredIp, ip) ||
+        !parseIPAddress(configuredGateway, gateway) ||
+        !parseIPAddress(configuredSubnet, subnet)) {
+
+        Serial.println(
+            "[NET] Saved static IP configuration is invalid. Using DHCP."
+        );
+        staticIpEnabled = false;
+        return false;
+    }
+
+    const bool configured =
+        configuredDns.length() > 0 && parseIPAddress(configuredDns, dns)
+            ? WiFi.config(ip, gateway, subnet, dns)
+            : WiFi.config(ip, gateway, subnet);
+
+    Serial.println(
+        String("[NET] Static IP applied before WiFi.begin(): ") +
+        (configured ? "success." : "failed; WiFi may use DHCP.")
+    );
+    return configured;
 }
 
 void applySavedStaticIp(
@@ -1540,7 +1583,7 @@ String readHttpLine(
     WiFiClient& client,
     bool& tooLong,
     bool& timedOut
-) {
+) { 
 
     String line;
 
@@ -2071,6 +2114,11 @@ void setupWiFi() {
     // --------------------------------------------------------
 
     loadStaticIpSettings();
+
+    // WiFiManager's static-IP setting only affects its own autoConnect()
+    // path. Apply the same values before the direct WiFi.begin() path so a
+    // successful hard-coded credential connection cannot take a DHCP lease.
+    applySavedStaticIpToStation();
 
     WiFiManager wifiManager;
 

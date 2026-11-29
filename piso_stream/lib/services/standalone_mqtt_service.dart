@@ -124,10 +124,7 @@ class StandaloneMqttService {
     return _connectSocketByHost(endpoint.host, port: endpoint.port);
   }
 
-  Future<bool> _connectSocketByHost(
-    String host, {
-    required int port,
-  }) async {
+  Future<bool> _connectSocketByHost(String host, {required int port}) async {
     _httpConnected = false;
     _stopHttpEventPolling();
     print('[CoinWS] connect requested host=$host port=$port');
@@ -145,7 +142,9 @@ class StandaloneMqttService {
         _connectedHost == normalizedHost &&
         _connectedPort == port &&
         _connectedTransport == ControllerTransport.socket) {
-      print('[CoinWS] reusing existing connection host=$normalizedHost port=$port');
+      print(
+        '[CoinWS] reusing existing connection host=$normalizedHost port=$port',
+      );
       return true;
     }
 
@@ -165,7 +164,9 @@ class StandaloneMqttService {
 
     if (_socket?.readyState == WebSocket.open &&
         (_connectedHost != normalizedHost || _connectedPort != port)) {
-      print('[CoinWS] closing old socket for host=$_connectedHost port=$_connectedPort');
+      print(
+        '[CoinWS] closing old socket for host=$_connectedHost port=$_connectedPort',
+      );
       await disconnect();
     }
 
@@ -480,10 +481,7 @@ class StandaloneMqttService {
     return await _loadCommunicationMode() == ControllerCommunicationMode.http;
   }
 
-  Future<bool> _connectHttpByHost(
-    String host, {
-    required int port,
-  }) async {
+  Future<bool> _connectHttpByHost(String host, {required int port}) async {
     print('[CoinHTTP] connect requested host=$host port=$port');
     final normalizedHost = _normalizeControllerHost(host);
     if (normalizedHost.isEmpty) {
@@ -502,11 +500,16 @@ class StandaloneMqttService {
     try {
       final connectionHost = await _resolveConnectionHost(
         normalizedHost,
-        serviceType: '_http._tcp.',
+        serviceType: '_pisocoin._tcp.',
       );
 
       final response = await http
-          .get(_httpUri(connectionHost, '/api/status', port: port))
+          .get(
+            _httpUri(connectionHost, '/api/status', port: port),
+            headers: const <String, String>{
+              HttpHeaders.connectionHeader: 'close',
+            },
+          )
           .timeout(_httpTimeout);
 
       final decoded = _decodeHttpResponse(response);
@@ -715,6 +718,9 @@ class StandaloneMqttService {
                 'launcher_device_id': launcherDeviceId,
               },
             ),
+            headers: const <String, String>{
+              HttpHeaders.connectionHeader: 'close',
+            },
           )
           .timeout(_httpTimeout);
       final data = _decodeHttpResponse(response);
@@ -775,6 +781,7 @@ class StandaloneMqttService {
             _httpUri(host, path, port: _connectedPort),
             headers: const <String, String>{
               HttpHeaders.contentTypeHeader: 'application/json',
+              HttpHeaders.connectionHeader: 'close',
             },
             body: jsonEncode(payload),
           )

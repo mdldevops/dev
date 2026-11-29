@@ -6,6 +6,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.os.BatteryManager
+import android.os.UserManager
 import android.util.Base64
 import android.util.Log
 import java.net.HttpURLConnection
@@ -37,6 +38,10 @@ class ChargingMonitorReceiver : BroadcastReceiver() {
         private const val relayStateKnownKey = "relay_state_known"
         private const val relayEnabledKey = "relay_enabled"
 
+        private fun isUserUnlocked(context: Context): Boolean {
+            return context.getSystemService(UserManager::class.java)?.isUserUnlocked == true
+        }
+
         fun scheduleNext(context: Context, delayMs: Long = intervalMs) {
             val alarmManager = context.getSystemService(AlarmManager::class.java) ?: return
             val pendingIntent = buildPendingIntent(context)
@@ -61,6 +66,10 @@ class ChargingMonitorReceiver : BroadcastReceiver() {
 
         fun triggerRefresh(context: Context, resetDecisionCache: Boolean) {
             val appContext = context.applicationContext
+            if (!isUserUnlocked(appContext)) {
+                Log.d(logTag, "Charging monitor refresh deferred: user locked")
+                return
+            }
             ChargingMonitorService.start(appContext)
             if (resetDecisionCache) {
                 appContext.getSharedPreferences(nativePrefsName, Context.MODE_PRIVATE)
@@ -81,6 +90,9 @@ class ChargingMonitorReceiver : BroadcastReceiver() {
         }
 
         fun evaluateNow(context: Context): Map<String, Any?> {
+            if (!isUserUnlocked(context)) {
+                return mapOf("status" to "skipped_user_locked")
+            }
             return ChargingMonitorReceiver().evaluateCharging(context.applicationContext)
         }
 
@@ -101,6 +113,10 @@ class ChargingMonitorReceiver : BroadcastReceiver() {
         if (intent.action != actionRun) {
             return
         }
+        if (!isUserUnlocked(context)) {
+            Log.d(logTag, "Charging monitor alarm deferred: user locked")
+            return
+        }
 
         val pendingResult = goAsync()
         Thread {
@@ -116,6 +132,10 @@ class ChargingMonitorReceiver : BroadcastReceiver() {
     }
 
     private fun evaluateCharging(context: Context): Map<String, Any?> {
+        if (!isUserUnlocked(context)) {
+            Log.d(logTag, "Charging monitor evaluation deferred: user locked")
+            return result("skipped_user_locked")
+        }
         val flutterPrefs = context.getSharedPreferences(flutterPrefsName, Context.MODE_PRIVATE)
         val chargingControlEnabled = flutterPrefs.getBoolean(chargingControlEnabledKey, true)
         if (!chargingControlEnabled) {

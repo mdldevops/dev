@@ -15,6 +15,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.UserManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import android.util.Log
@@ -41,6 +42,11 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
     private val logTag = "PisoStreamKiosk"
 
     override fun onReceive(context: Context, intent: Intent) {
+        if (context.getSystemService(UserManager::class.java)?.isUserUnlocked != true) {
+            Log.d(logTag, "Deferring session alarm handling: user locked")
+            return
+        }
+
         when (intent.action) {
             ACTION_WARN_ONE_MINUTE -> {
                 showWarningNotification(

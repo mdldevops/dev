@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.UserManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import java.util.concurrent.Executors
@@ -21,6 +22,11 @@ class ChargingMonitorService : Service() {
         private const val intervalMs = 60_000L
 
         fun start(context: Context) {
+            val appContext = context.applicationContext
+            if (appContext.getSystemService(UserManager::class.java)?.isUserUnlocked != true) {
+                Log.d(logTag, "Charging foreground service deferred: user locked")
+                return
+            }
             val intent = Intent(context.applicationContext, ChargingMonitorService::class.java)
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -43,6 +49,10 @@ class ChargingMonitorService : Service() {
         override fun run() {
             executor.execute {
                 try {
+                    if (getSystemService(UserManager::class.java)?.isUserUnlocked != true) {
+                        Log.d(logTag, "Charging foreground monitor deferred: user locked")
+                        return@execute
+                    }
                     Log.d(logTag, "Charging foreground monitor tick")
                     val result = ChargingMonitorReceiver.evaluateNow(applicationContext)
                     Log.d(logTag, "Charging foreground monitor result=$result")

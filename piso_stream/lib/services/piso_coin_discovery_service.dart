@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:multicast_dns/multicast_dns.dart';
 
 class PisoCoinDiscoveredDevice {
@@ -18,10 +20,20 @@ class PisoCoinDiscoveryService {
   const PisoCoinDiscoveryService();
 
   static const String _serviceType = '_pisocoin._tcp.local';
+  static const MethodChannel _platformChannel = MethodChannel(
+    'com.example.piso_stream/installed_apps',
+  );
 
   Future<List<PisoCoinDiscoveredDevice>> scan({
     Duration timeout = const Duration(seconds: 4),
   }) async {
+    if (Platform.isAndroid) {
+      final nativeDevices = await _scanWithAndroidNsd(timeout);
+      if (nativeDevices.isNotEmpty) {
+        return nativeDevices;
+      }
+    }
+
     final client = MDnsClient();
     final devices = <String, PisoCoinDiscoveredDevice>{};
 
@@ -66,6 +78,44 @@ class PisoCoinDiscoveryService {
     final sortedDevices = devices.values.toList()
       ..sort((a, b) => a.hostname.compareTo(b.hostname));
     return sortedDevices;
+  }
+
+  Future<List<PisoCoinDiscoveredDevice>> _scanWithAndroidNsd(
+    Duration timeout,
+  ) async {
+    try {
+      final rawDevices = await _platformChannel.invokeListMethod<dynamic>(
+        'discoverPisoCoinControllers',
+        <String, dynamic>{'timeoutMs': timeout.inMilliseconds},
+      );
+      if (rawDevices == null || rawDevices.isEmpty) {
+        return const <PisoCoinDiscoveredDevice>[];
+      }
+
+      final devices = <String, PisoCoinDiscoveredDevice>{};
+      for (final rawDevice in rawDevices) {
+        if (rawDevice is! Map) {
+          continue;
+        }
+        final hostname = _normalizeHostname(
+          (rawDevice['hostname'] ?? '').toString(),
+        );
+        if (!_isValidPisoCoinHostname(hostname)) {
+          continue;
+        }
+        devices[hostname.toLowerCase()] = PisoCoinDiscoveredDevice(
+          hostname: hostname,
+          port: (rawDevice['port'] as num?)?.toInt() ?? 80,
+          ipAddress: (rawDevice['ipAddress'] as String?)?.trim(),
+        );
+      }
+
+      final sortedDevices = devices.values.toList()
+        ..sort((a, b) => a.hostname.compareTo(b.hostname));
+      return sortedDevices;
+    } catch (_) {
+      return const <PisoCoinDiscoveredDevice>[];
+    }
   }
 
   Future<String?> _lookupIpv4Address(MDnsClient client, String hostname) async {

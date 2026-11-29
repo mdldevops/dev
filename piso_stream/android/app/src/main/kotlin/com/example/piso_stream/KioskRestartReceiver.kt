@@ -5,8 +5,12 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.UserManager
+import android.util.Log
 
 class KioskRestartReceiver : BroadcastReceiver() {
+    private val logTag = "PisoStreamKiosk"
+
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
         if (
@@ -17,6 +21,14 @@ class KioskRestartReceiver : BroadcastReceiver() {
         ) {
             return
         }
+
+        val userManager = context.getSystemService(UserManager::class.java)
+        if (userManager?.isUserUnlocked != true) {
+            Log.d(logTag, "Deferring launcher startup until ACTION_USER_UNLOCKED. action=$action")
+            return
+        }
+
+        Log.d(logTag, "Starting launcher after user unlock. action=$action")
 
         val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)
             ?.apply {

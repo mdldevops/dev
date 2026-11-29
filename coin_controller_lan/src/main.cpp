@@ -31,7 +31,7 @@ const unsigned long ACCEPTOR_OPEN_DELAY_MS = 100;
 const unsigned long SESSION_LEASE_TIMEOUT_MS = 60000;
 
 // HTTP
-const unsigned long HTTP_REQUEST_TIMEOUT_MS = 500;
+const unsigned long HTTP_REQUEST_TIMEOUT_MS = 2000;
 const size_t MAX_HTTP_LINE_LENGTH = 192;
 const size_t MAX_HTTP_HEADER_BYTES = 1024;
 const size_t MAX_HTTP_BODY_BYTES = 512;
@@ -398,7 +398,8 @@ void startMDNS() {
         mdns.addServiceRecord(
             serviceName.c_str(),
             HTTP_PORT,
-            MDNSServiceTCP
+            MDNSServiceTCP,
+            NULL
         );
 
     if (serviceResult != 1) {
@@ -412,6 +413,8 @@ void startMDNS() {
             String(PISOCOIN_MDNS_SERVICE_TYPE) +
             ":" +
             String(HTTP_PORT) +
+            " record=" +
+            serviceName +
             " result=" +
             String(serviceResult) +
             ". Will retry."
@@ -429,6 +432,10 @@ void startMDNS() {
         String(PISOCOIN_MDNS_SERVICE_TYPE) +
         ":" +
         String(HTTP_PORT)
+    );
+    Serial.println(
+        "[NET] mDNS record: " +
+        serviceName
     );
     Serial.println("[NET] IP: " + Ethernet.localIP().toString());
 }
@@ -1719,6 +1726,13 @@ void handleHttpClient(
 
     if (timedOut || requestLine.length() == 0) {
 
+        writeJsonResponse(
+            client,
+            408,
+            "{\"type\":\"error\","
+            "\"message\":\"HTTP request timed out.\"}"
+        );
+
         client.stop();
 
         return;
@@ -1798,6 +1812,13 @@ void handleHttpClient(
         }
 
         if (timedOut) {
+
+            writeJsonResponse(
+                client,
+                408,
+                "{\"type\":\"error\","
+                "\"message\":\"HTTP headers timed out.\"}"
+            );
 
             client.stop();
 
