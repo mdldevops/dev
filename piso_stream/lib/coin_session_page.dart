@@ -78,6 +78,7 @@ class _CoinSessionPageState extends State<CoinSessionPage>
   bool _isStandaloneMode = false;
   bool _cancelDelayActive = true;
   Timer? _cancelDelayTimer;
+  Timer? _coinSessionLeaseTimer;
   late String _activeSessionId;
   int? _expectedSessionExpiryMs;
   late Duration _lastCommittedSelectedTime;
@@ -96,6 +97,7 @@ class _CoinSessionPageState extends State<CoinSessionPage>
     _showStartPlaying = _selectedTime > Duration.zero;
     _startCountdown();
     _startCancelDelay();
+    unawaited(_setCoinSessionActivity(true));
 
     _initializeKiosk();
     _refreshChargingMonitor();
@@ -106,6 +108,8 @@ class _CoinSessionPageState extends State<CoinSessionPage>
     WidgetsBinding.instance.removeObserver(this);
     _timer?.cancel();
     _cancelDelayTimer?.cancel();
+    _coinSessionLeaseTimer?.cancel();
+    unawaited(_setCoinSessionActivity(false));
     _audioService.stopAudio();
     if (!_isClosing) {
       kiosk.dispose();
@@ -117,7 +121,38 @@ class _CoinSessionPageState extends State<CoinSessionPage>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      unawaited(_setCoinSessionActivity(true));
       _refreshChargingMonitor();
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      unawaited(_setCoinSessionActivity(false));
+    }
+  }
+
+  Future<void> _setCoinSessionActivity(bool active) async {
+    if (widget.currentCustomerRole == 'admin') return;
+    if (!active) _coinSessionLeaseTimer?.cancel();
+    try {
+      final updated = await _channel.invokeMethod<bool>(
+        'setCoinSessionActive',
+        {'active': active, 'sessionId': _activeSessionId},
+      );
+      debugPrint(
+        '[PisoSession] coin page active=$active sessionId=$_activeSessionId accepted=$updated',
+      );
+      if (active && updated == true && mounted) {
+        _coinSessionLeaseTimer?.cancel();
+        _coinSessionLeaseTimer = Timer.periodic(const Duration(seconds: 10), (
+          _,
+        ) {
+          unawaited(_setCoinSessionActivity(true));
+        });
+      }
+    } on PlatformException catch (error) {
+      debugPrint(
+        '[PisoSession] coin page activity update failed active=$active sessionId=$_activeSessionId: ${error.message}',
+      );
     }
   }
 
@@ -355,6 +390,7 @@ class _CoinSessionPageState extends State<CoinSessionPage>
                   : 'Waiting for socket connection.');
       });
     } catch (error) {
+      await _setCoinSessionActivity(false);
       if (!mounted) {
         return;
       }
@@ -393,7 +429,7 @@ class _CoinSessionPageState extends State<CoinSessionPage>
       return;
     }
 
-    _goToMainPage();
+    await _goToMainPage();
   }
 
   Future<void> _handleNoTimeTimeout() async {
@@ -405,7 +441,9 @@ class _CoinSessionPageState extends State<CoinSessionPage>
     await _cancelAndExit();
   }
 
-  void _goToMainPage() {
+  Future<void> _goToMainPage() async {
+    await _setCoinSessionActivity(false);
+    if (!mounted) return;
     Navigator.of(context).pushAndRemoveUntil(
       MaterialPageRoute(builder: (_) => const ArcadeLaunchPage()),
       (route) => false,
@@ -413,6 +451,7 @@ class _CoinSessionPageState extends State<CoinSessionPage>
   }
 
   Future<void> _goToMenuPage() async {
+    await _setCoinSessionActivity(false);
     await _sessionUpdateQueue;
     final prefs = await SharedPreferences.getInstance();
     await prefs.reload();

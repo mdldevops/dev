@@ -499,6 +499,17 @@ class MainActivity : FlutterActivity() {
                             )
                         }
                     }
+                    "setCoinSessionActive" -> {
+                        val active = call.argument<Boolean>("active") ?: false
+                        val sessionId = call.argument<String>("sessionId")
+                        if (sessionId.isNullOrBlank()) {
+                            result.error("INVALID_COIN_SESSION", "sessionId is required.", null)
+                        } else if (setCoinSessionActive(active, sessionId)) {
+                            result.success(true)
+                        } else {
+                            result.error("COIN_SESSION_STATE_CONFLICT", "Coin-session state changed before it could be updated.", null)
+                        }
+                    }
                     "canDrawTimeOverlay" -> {
                         result.success(Settings.canDrawOverlays(this))
                     }
@@ -584,6 +595,11 @@ class MainActivity : FlutterActivity() {
             return
         }
         initializeAfterUserUnlock("onResume")
+        if (isDeviceOwnerApp()) {
+            devicePolicyManager?.let { manager ->
+                SuspendedPackageRecovery.restoreDue(this, manager, adminComponent, logTag)
+            }
+        }
         stopRemainingTimeOverlay()
         ChargingMonitorService.start(this)
         ChargingMonitorReceiver.triggerRefresh(this, resetDecisionCache = false)
@@ -1000,12 +1016,17 @@ class MainActivity : FlutterActivity() {
                 KioskSessionAlarmReceiver.EXTRA_SESSION_EXPIRY_MS, -1L
             ) ?: -1L
             val prefs = getSharedPreferences(flutterPrefsName, Context.MODE_PRIVATE)
-            val activeSessionId = prefs.getString(sessionIdPrefKey, null)
-            val activeExpiry = prefs.getLong(sessionExpiresAtPrefKey, 0L)
-            if (alarmSessionId.isNullOrBlank() || alarmSessionId != activeSessionId ||
-                alarmExpiry != activeExpiry
+            val validation = synchronized(SessionStateSynchronization.lock) {
+                val activeSessionId = prefs.getString(sessionIdPrefKey, null)
+                val activeExpiry = prefs.getLong(sessionExpiresAtPrefKey, 0L)
+                val coinSessionActive = !alarmSessionId.isNullOrBlank() &&
+                    CoinSessionAlarmState.isActiveFor(prefs, alarmSessionId, System.currentTimeMillis())
+                Triple(activeSessionId, activeExpiry, coinSessionActive)
+            }
+            if (alarmSessionId.isNullOrBlank() || alarmSessionId != validation.first ||
+                alarmExpiry != validation.second || validation.third
             ) {
-                Log.w(logTag, "SESSION_RETURN_INTENT_STALE sessionId=$alarmSessionId activeSessionId=$activeSessionId alarmExpiry=$alarmExpiry activeExpiry=$activeExpiry")
+                Log.i(logTag, "SESSION_RETURN_INTENT_REJECTED sessionId=$alarmSessionId activeSessionId=${validation.first} alarmExpiry=$alarmExpiry activeExpiry=${validation.second} coinSessionActive=${validation.third}")
                 intent.removeExtra(EXTRA_ENFORCE_CLOSE_RETURN)
                 intent.removeExtra(EXTRA_FORCE_SCREEN_ON)
                 return
@@ -1789,6 +1810,8 @@ class MainActivity : FlutterActivity() {
             .putString(sessionIdPrefKey, sessionId)
             .putLong(sessionExpiresAtPrefKey, expiresAtMs)
             .putBoolean("flutter.session_expired_pending", false)
+            .remove(CoinSessionAlarmState.SUPPRESSED_WARNING_SESSION_ID_KEY)
+            .remove(CoinSessionAlarmState.SUPPRESSED_WARNING_EXPIRY_KEY)
             .remove(expiredSessionIdPrefKey)
             .remove(expiredSessionExpiryPrefKey)
             .commit()
@@ -1919,6 +1942,72 @@ class MainActivity : FlutterActivity() {
         )
     }
 
+    private fun setCoinSessionActive(active: Boolean, sessionId: String): Boolean =
+        synchronized(SessionStateSynchronization.lock) {
+            val prefs = getSharedPreferences(flutterPrefsName, Context.MODE_PRIVATE)
+            val currentSessionId = prefs.getString(sessionIdPrefKey, null)
+            val storedActiveId = prefs.getString(CoinSessionAlarmState.ACTIVE_SESSION_ID_KEY, null)
+            if (active) {
+                if (currentSessionId != null && currentSessionId != sessionId) {
+                    Log.w(logTag, "COIN_SESSION_ACTIVE_REJECTED requestedSessionId=$sessionId currentSessionId=$currentSessionId")
+                    return@synchronized false
+                }
+                val leaseUntilMs = System.currentTimeMillis() + 30_000L
+                val saved = prefs.edit()
+                    .putString(CoinSessionAlarmState.ACTIVE_SESSION_ID_KEY, sessionId)
+                    .putLong(CoinSessionAlarmState.ACTIVE_UNTIL_KEY, leaseUntilMs)
+                    .commit()
+                Log.i(logTag, "COIN_SESSION_ACTIVITY active=true sessionId=$sessionId leaseUntilMs=$leaseUntilMs saved=$saved")
+                return@synchronized saved
+            }
+
+            if (storedActiveId == null) return@synchronized true
+            if (storedActiveId != sessionId) {
+                Log.i(logTag, "COIN_SESSION_ACTIVITY_CLEAR_IGNORED requestedSessionId=$sessionId activeSessionId=$storedActiveId")
+                return@synchronized false
+            }
+            val currentExpiry = prefs.getLong(sessionExpiresAtPrefKey, 0L)
+            val warningWasSuppressed =
+                prefs.getString(CoinSessionAlarmState.SUPPRESSED_WARNING_SESSION_ID_KEY, null) == sessionId &&
+                    prefs.getLong(CoinSessionAlarmState.SUPPRESSED_WARNING_EXPIRY_KEY, 0L) == currentExpiry
+            val cleared = prefs.edit()
+                .remove(CoinSessionAlarmState.ACTIVE_SESSION_ID_KEY)
+                .remove(CoinSessionAlarmState.ACTIVE_UNTIL_KEY)
+                .remove(CoinSessionAlarmState.SUPPRESSED_WARNING_SESSION_ID_KEY)
+                .remove(CoinSessionAlarmState.SUPPRESSED_WARNING_EXPIRY_KEY)
+                .commit()
+            if (!cleared) return@synchronized false
+
+            val remainingMs = currentExpiry - System.currentTimeMillis()
+            if (prefs.getString(sessionIdPrefKey, null) == sessionId &&
+                remainingMs > 0L && (warningWasSuppressed || remainingMs <= 20_000L)
+            ) {
+                val alarmManager = getSystemService(AlarmManager::class.java)
+                if (alarmManager == null) {
+                    Log.e(logTag, "COIN_SESSION_WARNING_RESTORE_FAILED sessionId=$sessionId reason=AlarmManager unavailable")
+                } else {
+                    val now = System.currentTimeMillis()
+                    val pendingIntent = buildSessionAlarmPendingIntent(
+                        requestCode = sessionWarnTwentySecondsRequestCode,
+                        action = KioskSessionAlarmReceiver.ACTION_WARN_TWENTY_SECONDS,
+                        sessionId = sessionId,
+                        expiresAtMs = currentExpiry,
+                        title = "20 seconds remaining",
+                        body = "20 seconds remain. Insert coins now if you want to continue your session."
+                    )
+                    alarmManager.setExactAndAllowWhileIdle(
+                        AlarmManager.RTC_WAKEUP,
+                        now + 250L,
+                        pendingIntent
+                    )
+                    Log.i(logTag, "COIN_SESSION_WARNING_RESTORED sessionId=$sessionId expiryMs=$currentExpiry remainingMs=$remainingMs")
+                }
+            } else {
+                Log.i(logTag, "COIN_SESSION_WARNING_NOT_NEEDED sessionId=$sessionId expiryMs=$currentExpiry remainingMs=$remainingMs")
+            }
+            true
+        }
+
     private fun buildSessionAlarmPendingIntent(
         requestCode: Int,
         action: String,
@@ -2015,11 +2104,11 @@ class MainActivity : FlutterActivity() {
         val revokedFromLockTask = revokePackageFromLockTaskAllowlistForReturn()
         var policyApplied = false
         val closeResults = targetPackages.map { targetPackage ->
-            val suspendedByPolicy = temporarilySuspendAndRestorePackage(targetPackage)
+            val suspension = temporarilySuspendAndRestorePackage(targetPackage)
             val hiddenByPolicy = temporarilyHideAndRestorePackage(targetPackage)
             val taskRemoved = aggressivelyForceStopPackage(targetPackage)
-            policyApplied = policyApplied || suspendedByPolicy || hiddenByPolicy || taskRemoved
-            "$targetPackage[suspend=$suspendedByPolicy hide=$hiddenByPolicy taskRemoved=$taskRemoved]"
+            policyApplied = policyApplied || suspension.suspensionApplied || hiddenByPolicy || taskRemoved
+            "$targetPackage[suspendApplied=${suspension.suspensionApplied} restoreScheduled=${suspension.restorationScheduled} hidePolicyApplied=$hiddenByPolicy taskRemoved=$taskRemoved]"
         }
         val debugSummary =
             "pkgs=${closeResults.joinToString(",")} revoke=$revokedFromLockTask"
@@ -2131,41 +2220,31 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun temporarilySuspendAndRestorePackage(targetPackage: String): Boolean {
+    private fun temporarilySuspendAndRestorePackage(targetPackage: String): PackageSuspensionResult {
         if (!isDeviceOwnerApp() || Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
-            return false
+            return PackageSuspensionResult(false, false)
         }
 
-        val dpm = devicePolicyManager ?: return false
+        val dpm = devicePolicyManager ?: return PackageSuspensionResult(false, false)
         return try {
+            val restoreAtMs = System.currentTimeMillis() + 1500L
+            if (!SuspendedPackageRecovery.record(this, targetPackage, restoreAtMs)) {
+                Log.e(logTag, "PACKAGE_SUSPEND_ABORTED package=$targetPackage reason=restore marker could not be persisted")
+                return PackageSuspensionResult(false, false)
+            }
             val failedPackages = dpm.setPackagesSuspended(adminComponent, arrayOf(targetPackage), true)
             if (failedPackages.isNotEmpty()) {
+                SuspendedPackageRecovery.clear(this, targetPackage)
                 Log.w(logTag, "Package suspend failed package=$targetPackage failures=${failedPackages.joinToString()}")
-                return false
+                return PackageSuspensionResult(false, false)
             }
-            Handler(Looper.getMainLooper()).postDelayed(
-                {
-                    try {
-                        val restoreFailures = dpm.setPackagesSuspended(adminComponent, arrayOf(targetPackage), false)
-                        if (restoreFailures.isEmpty()) {
-                            Log.d(logTag, "Restored suspended package $targetPackage")
-                        } else {
-                            Log.e(logTag, "Failed to restore package suspension package=$targetPackage failures=${restoreFailures.joinToString()}")
-                        }
-                    } catch (error: Exception) {
-                        Log.w(
-                            logTag,
-                            "Failed to restore suspended package $targetPackage: ${error.message}"
-                        )
-                    }
-                },
-                1500L
-            )
-            Log.d(logTag, "Suspended package $targetPackage")
-            true
+            SuspendedPackageRecovery.schedule(this, dpm, adminComponent, targetPackage, 1500L)
+            Log.i(logTag, "PACKAGE_SUSPEND_RESULT package=$targetPackage suspended=true restorationScheduled=true")
+            PackageSuspensionResult(true, true)
         } catch (error: Exception) {
+            // Leave the persisted marker for onResume recovery if suspension may have succeeded.
             Log.w(logTag, "Failed to suspend package $targetPackage: ${error.message}")
-            false
+            PackageSuspensionResult(false, false)
         }
     }
 

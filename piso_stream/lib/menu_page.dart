@@ -384,6 +384,23 @@ class _MenuPageState extends State<MenuPage> {
     }
   }
 
+  Future<bool> _setCoinSessionActivity(bool active) async {
+    final sessionId = _sessionId;
+    if (sessionId == null || sessionId.isEmpty) return false;
+    try {
+      return await _channel.invokeMethod<bool>('setCoinSessionActive', {
+            'active': active,
+            'sessionId': sessionId,
+          }) ??
+          false;
+    } on PlatformException catch (error) {
+      debugPrint(
+        '[PisoSession] coin-page activity update failed active=$active: ${error.message}',
+      );
+      return false;
+    }
+  }
+
   Future<void> _handleResumeChecks() async {
     if (!mounted) {
       return;
@@ -756,6 +773,7 @@ class _MenuPageState extends State<MenuPage> {
       });
     }
 
+    var coinPageActivitySet = false;
     try {
       await _cancelSessionWarningNotification();
       await _clearReturnToMenuOnHome();
@@ -844,6 +862,53 @@ class _MenuPageState extends State<MenuPage> {
         }
       }
 
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.reload();
+      final storedSessionId = prefs.getString(AppSettings.sessionIdKey);
+      final storedExpiry = prefs.getInt(AppSettings.sessionExpiresAtKey);
+      if (storedExpiry != null && storedSessionId != null) {
+        _sessionId = storedSessionId;
+        _sessionExpiresAt = DateTime.fromMillisecondsSinceEpoch(storedExpiry);
+      }
+      _sessionId ??= AppSettings.newSessionId();
+      coinPageActivitySet = await _setCoinSessionActivity(true);
+      if (!coinPageActivitySet) {
+        if (_isStandaloneMode) {
+          try {
+            await ControllerCommunicationService.instance.closeSession(
+              launcherDeviceId:
+                  await DeviceIdentityService.getOrCreateDeviceId(),
+              launcherDeviceName: widget.deviceName,
+            );
+          } catch (error) {
+            debugPrint(
+              '[PisoSession] failed to release coin controller after activity-mark failure: $error',
+            );
+          }
+        } else if (_deviceId != null) {
+          try {
+            await ApiService.endSession(
+              _deviceId!,
+              deviceName: widget.deviceName,
+            );
+          } catch (error) {
+            debugPrint(
+              '[PisoSession] failed to release server session after activity-mark failure: $error',
+            );
+          }
+        }
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Unable to protect coin insertion from the session warning. Please try again.',
+            ),
+          ),
+        );
+        return;
+      }
+
+      if (!mounted) return;
       await Navigator.of(context).pushReplacement(
         MaterialPageRoute(
           builder: (_) => CoinSessionPage(
@@ -861,6 +926,9 @@ class _MenuPageState extends State<MenuPage> {
         ),
       );
     } finally {
+      if (coinPageActivitySet) {
+        await _setCoinSessionActivity(false);
+      }
       if (mounted) {
         setState(() {
           _isOpeningCoinPage = false;

@@ -9,6 +9,7 @@ import android.content.ComponentName
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.media.AudioAttributes
 import android.media.RingtoneManager
 import android.net.Uri
@@ -25,6 +26,114 @@ import java.util.concurrent.Executors
 
 internal object SessionStateSynchronization {
     val lock = Any()
+}
+
+internal data class PackageSuspensionResult(
+    val suspensionApplied: Boolean,
+    val restorationScheduled: Boolean
+)
+
+internal object CoinSessionAlarmState {
+    const val ACTIVE_SESSION_ID_KEY = "flutter.coin_session_active_id"
+    const val ACTIVE_UNTIL_KEY = "flutter.coin_session_active_until_ms"
+    const val SUPPRESSED_WARNING_SESSION_ID_KEY = "flutter.coin_session_suppressed_warning_id"
+    const val SUPPRESSED_WARNING_EXPIRY_KEY = "flutter.coin_session_suppressed_warning_expiry_ms"
+
+    fun isActiveFor(prefs: SharedPreferences, sessionId: String, nowMs: Long): Boolean =
+        prefs.getString(ACTIVE_SESSION_ID_KEY, null) == sessionId &&
+            prefs.getLong(ACTIVE_UNTIL_KEY, 0L) > nowMs
+}
+
+internal object SuspendedPackageRecovery {
+    private const val PREFS_NAME = "kiosk_policy_prefs"
+    private const val PACKAGES_KEY = "pending_package_restores"
+    private const val RESTORE_AT_PREFIX = "pending_package_restore_at_"
+    private val lock = Any()
+
+    fun record(context: Context, packageName: String, restoreAtMs: Long): Boolean =
+        synchronized(lock) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val packages = prefs.getStringSet(PACKAGES_KEY, emptySet()).orEmpty().toMutableSet()
+            packages.add(packageName)
+            prefs.edit()
+                .putStringSet(PACKAGES_KEY, packages)
+                .putLong(RESTORE_AT_PREFIX + packageName, restoreAtMs)
+                .commit()
+        }
+
+    fun clear(context: Context, packageName: String) = synchronized(lock) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val packages = prefs.getStringSet(PACKAGES_KEY, emptySet()).orEmpty().toMutableSet()
+        packages.remove(packageName)
+        prefs.edit()
+            .putStringSet(PACKAGES_KEY, packages)
+            .remove(RESTORE_AT_PREFIX + packageName)
+            .commit()
+    }
+
+    fun schedule(
+        context: Context,
+        manager: DevicePolicyManager,
+        admin: ComponentName,
+        packageName: String,
+        delayMs: Long
+    ) {
+        Handler(Looper.getMainLooper()).postDelayed({
+            restoreOne(context, manager, admin, packageName)
+        }, delayMs)
+    }
+
+    fun restoreDue(
+        context: Context,
+        manager: DevicePolicyManager,
+        admin: ComponentName,
+        logTag: String
+    ) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val packages = prefs.getStringSet(PACKAGES_KEY, emptySet()).orEmpty().toList()
+        packages.forEach { packageName ->
+            val restoreAt = prefs.getLong(RESTORE_AT_PREFIX + packageName, 0L)
+            if (restoreAt <= System.currentTimeMillis()) {
+                if (!restoreOne(context, manager, admin, packageName)) {
+                    Log.w(logTag, "PACKAGE_RESTORE_PENDING package=$packageName retry=scheduled")
+                }
+            }
+        }
+    }
+
+    private fun restoreOne(
+        context: Context,
+        manager: DevicePolicyManager,
+        admin: ComponentName,
+        packageName: String
+    ): Boolean {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (!prefs.getStringSet(PACKAGES_KEY, emptySet()).orEmpty().contains(packageName)) {
+            return true
+        }
+        val restoreAt = prefs.getLong(RESTORE_AT_PREFIX + packageName, 0L)
+        val waitMs = restoreAt - System.currentTimeMillis()
+        if (waitMs > 0) {
+            schedule(context, manager, admin, packageName, waitMs)
+            return false
+        }
+        return try {
+            val failed = manager.setPackagesSuspended(admin, arrayOf(packageName), false)
+            if (failed.isEmpty()) {
+                clear(context, packageName)
+                Log.i("PisoStreamKiosk", "PACKAGE_RESTORE_RESULT package=$packageName restored=true")
+                true
+            } else {
+                Log.e("PisoStreamKiosk", "PACKAGE_RESTORE_RESULT package=$packageName restored=false failures=${failed.joinToString()}")
+                schedule(context, manager, admin, packageName, 10_000L)
+                false
+            }
+        } catch (error: Exception) {
+            Log.e("PisoStreamKiosk", "PACKAGE_RESTORE_RESULT package=$packageName restored=false", error)
+            schedule(context, manager, admin, packageName, 10_000L)
+            false
+        }
+    }
 }
 
 class KioskSessionAlarmReceiver : BroadcastReceiver() {
@@ -58,18 +167,29 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val alarmSessionId = intent.getStringExtra(EXTRA_SESSION_ID)
         val prefs = context.getSharedPreferences(FLUTTER_PREFS_NAME, Context.MODE_PRIVATE)
-        val activeSessionId = prefs.getString("flutter.session_id", null)
         val alarmExpiry = intent.getLongExtra(EXTRA_SESSION_EXPIRY_MS, -1L)
-        val activeExpiry = prefs.getLong("flutter.session_expires_at", 0L)
-        if (alarmSessionId.isNullOrBlank() || alarmSessionId != activeSessionId ||
-            alarmExpiry <= 0L || alarmExpiry != activeExpiry
-        ) {
-            Log.w(logTag, "SESSION_ALARM_STALE action=${intent.action} sessionId=$alarmSessionId activeSessionId=$activeSessionId alarmExpiry=$alarmExpiry activeExpiry=$activeExpiry")
+        val currentAtReceipt = synchronized(SessionStateSynchronization.lock) {
+            val activeId = prefs.getString("flutter.session_id", null)
+            val activeExpiry = prefs.getLong("flutter.session_expires_at", 0L)
+            Triple(activeId, activeExpiry, alarmSessionId == activeId && alarmExpiry > 0L && alarmExpiry == activeExpiry)
+        }
+        if (alarmSessionId.isNullOrBlank() || !currentAtReceipt.third) {
+            Log.w(logTag, "SESSION_ALARM_STALE action=${intent.action} sessionId=$alarmSessionId activeSessionId=${currentAtReceipt.first} alarmExpiry=$alarmExpiry activeExpiry=${currentAtReceipt.second}")
             return
         }
         if (context.getSystemService(UserManager::class.java)?.isUserUnlocked != true) {
             Log.d(logTag, "Deferring session alarm handling: user locked")
             return
+        }
+        context.getSystemService(DevicePolicyManager::class.java)?.let { manager ->
+            if (manager.isDeviceOwnerApp(context.packageName)) {
+                SuspendedPackageRecovery.restoreDue(
+                    context,
+                    manager,
+                    ComponentName(context, KioskDeviceAdminReceiver::class.java),
+                    logTag
+                )
+            }
         }
 
         when (intent.getStringExtra(EXTRA_ALARM_ACTION) ?: intent.action) {
@@ -85,7 +205,7 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
             ACTION_WARN_TWENTY_SECONDS -> {
                 val title = intent.getStringExtra(EXTRA_TITLE) ?: "20 seconds remaining"
                 val body = intent.getStringExtra(EXTRA_BODY)
-                    ?: "Returning to launcher. Insert coins now if you want to continue your session."
+                    ?: "20 seconds remain. Insert coins now if you want to continue your session."
                 showWarningNotification(
                     context = context,
                     title = title,
@@ -350,26 +470,6 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
     }
 
     private fun returnLauncherToFront(context: Context, sessionId: String, expiryMs: Long) {
-        val activityManager =
-            context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-        val moved = activityManager?.appTasks?.any { appTask ->
-            val baseIntent = appTask.taskInfo?.baseIntent
-            if (baseIntent?.component?.className == MainActivity::class.java.name) {
-                try {
-                    appTask.moveToFront()
-                    true
-                } catch (_: Exception) {
-                    false
-                }
-            } else {
-                false
-            }
-        } == true
-
-        if (moved) {
-            Log.d("KioskSessionAlarmReceiver", "moved existing launcher task to front")
-        }
-
         val launchIntent = Intent(context, MainActivity::class.java).apply {
             flags =
                 Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -382,14 +482,28 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
             putExtra(MainActivity.EXTRA_FORCE_SCREEN_ON, true)
         }
 
-        try {
-            context.startActivity(launchIntent)
-            Log.d("KioskSessionAlarmReceiver", "launched MainActivity for 20-second warning")
-        } catch (ex: Exception) {
-            Log.w(
-                "KioskSessionAlarmReceiver",
-                "failed to launch MainActivity for 20-second warning: ${ex.message}"
-            )
+        synchronized(SessionStateSynchronization.lock) {
+            val prefs = context.getSharedPreferences(FLUTTER_PREFS_NAME, Context.MODE_PRIVATE)
+            val activeId = prefs.getString("flutter.session_id", null)
+            val activeExpiry = prefs.getLong("flutter.session_expires_at", 0L)
+            if (activeId != sessionId || activeExpiry != expiryMs) {
+                Log.i(logTag, "SESSION_RETURN_STALE_BEFORE_LAUNCH alarmSessionId=$sessionId activeSessionId=$activeId alarmExpiry=$expiryMs activeExpiry=$activeExpiry")
+                return
+            }
+            if (CoinSessionAlarmState.isActiveFor(prefs, sessionId, System.currentTimeMillis())) {
+                val saved = prefs.edit()
+                    .putString(CoinSessionAlarmState.SUPPRESSED_WARNING_SESSION_ID_KEY, sessionId)
+                    .putLong(CoinSessionAlarmState.SUPPRESSED_WARNING_EXPIRY_KEY, expiryMs)
+                    .commit()
+                Log.i(logTag, "SESSION_RETURN_SUPPRESSED coinSessionActive=true sessionId=$sessionId expiry=$expiryMs saved=$saved")
+                return
+            }
+            try {
+                context.startActivity(launchIntent)
+                Log.i(logTag, "SESSION_RETURN_LAUNCH_SENT sessionId=$sessionId expiry=$expiryMs")
+            } catch (error: Exception) {
+                Log.e(logTag, "SESSION_RETURN_LAUNCH_FAILED sessionId=$sessionId expiry=$expiryMs", error)
+            }
         }
     }
 
@@ -414,11 +528,11 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
         val revokedFromLockTask = revokePackageFromLockTaskAllowlist(context)
         var closeApplied = false
         val closeResults = targetPackages.map { targetPackage ->
-            val suspendedByPolicy = temporarilySuspendAndRestorePackage(context, targetPackage)
+            val suspension = temporarilySuspendAndRestorePackage(context, targetPackage)
             val hiddenByPolicy = temporarilyHideAndRestorePackage(context, targetPackage)
             val taskRemoved = removeTaskForPackage(context, targetPackage)
-            closeApplied = closeApplied || suspendedByPolicy || hiddenByPolicy || taskRemoved
-            "$targetPackage[suspend=$suspendedByPolicy hide=$hiddenByPolicy taskRemoved=$taskRemoved]"
+            closeApplied = closeApplied || suspension.suspensionApplied || hiddenByPolicy || taskRemoved
+            "$targetPackage[suspendApplied=${suspension.suspensionApplied} restoreScheduled=${suspension.restorationScheduled} hidePolicyApplied=$hiddenByPolicy taskRemoved=$taskRemoved]"
         }
         val debugSummary =
             "pkgs=${closeResults.joinToString(",")} revoke=$revokedFromLockTask"
@@ -599,64 +713,46 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
     private fun temporarilySuspendAndRestorePackage(
         context: Context,
         targetPackage: String
-    ): Boolean {
+    ): PackageSuspensionResult {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
-            return false
+            return PackageSuspensionResult(false, false)
         }
 
         val devicePolicyManager = context.getSystemService(DevicePolicyManager::class.java)
-            ?: return false
+            ?: return PackageSuspensionResult(false, false)
         val adminComponent = ComponentName(context, KioskDeviceAdminReceiver::class.java)
 
         if (!devicePolicyManager.isDeviceOwnerApp(context.packageName)) {
-            return false
+            return PackageSuspensionResult(false, false)
         }
 
         return try {
+            val restoreAtMs = System.currentTimeMillis() + 1500L
+            if (!SuspendedPackageRecovery.record(context, targetPackage, restoreAtMs)) {
+                Log.e(logTag, "PACKAGE_SUSPEND_ABORTED package=$targetPackage reason=restore marker could not be persisted")
+                return PackageSuspensionResult(false, false)
+            }
             val failedPackages = devicePolicyManager.setPackagesSuspended(
                 adminComponent,
                 arrayOf(targetPackage),
                 true
             )
             if (failedPackages.isNotEmpty()) {
+                SuspendedPackageRecovery.clear(context, targetPackage)
                 Log.w(logTag, "Package suspend failed package=$targetPackage failures=${failedPackages.joinToString()}")
-                return false
+                return PackageSuspensionResult(false, false)
             }
 
-            Handler(Looper.getMainLooper()).postDelayed(
-                {
-                    try {
-                        val restoreFailures = devicePolicyManager.setPackagesSuspended(
-                            adminComponent,
-                            arrayOf(targetPackage),
-                            false
-                        )
-                        if (restoreFailures.isEmpty()) {
-                            Log.d(logTag, "Restored suspended package $targetPackage")
-                        } else {
-                            Log.e(logTag, "Failed to restore package suspension package=$targetPackage failures=${restoreFailures.joinToString()}")
-                        }
-                    } catch (error: Exception) {
-                        Log.w(
-                            logTag,
-                            "Failed to restore suspended package $targetPackage: ${error.message}"
-                        )
-                    }
-                },
-                1500L
-            )
-
-            Log.d(
-                logTag,
-                "Suspended package $targetPackage"
-            )
-            true
+            SuspendedPackageRecovery.schedule(context, devicePolicyManager, adminComponent, targetPackage, 1500L)
+            Log.i(logTag, "PACKAGE_SUSPEND_RESULT package=$targetPackage suspended=true restorationScheduled=true")
+            PackageSuspensionResult(true, true)
         } catch (error: Exception) {
+            // Keep the persisted marker if the suspend may have succeeded before failure.
             Log.w(
                 logTag,
                 "Failed to suspend package $targetPackage: ${error.message}"
             )
-            false
+            PackageSuspensionResult(false, false)
         }
     }
 
