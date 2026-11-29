@@ -23,6 +23,10 @@ import java.io.File
 import java.util.LinkedHashSet
 import java.util.concurrent.Executors
 
+internal object SessionStateSynchronization {
+    val lock = Any()
+}
+
 class KioskSessionAlarmReceiver : BroadcastReceiver() {
     companion object {
         const val ACTION_WARN_ONE_MINUTE = "com.example.piso_stream.SESSION_WARN_ONE_MINUTE"
@@ -105,41 +109,52 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
 
     private fun handleSessionExpired(context: Context, sessionId: String, alarmExpiry: Long) {
         val prefs = context.getSharedPreferences(FLUTTER_PREFS_NAME, Context.MODE_PRIVATE)
-        val latestId = prefs.getString("flutter.session_id", null)
-        val latestExpiry = prefs.getLong("flutter.session_expires_at", 0L)
-        val now = System.currentTimeMillis()
-        if (latestId != sessionId || latestExpiry != alarmExpiry || latestExpiry > now) {
-            Log.w(logTag, "SESSION_EXPIRATION_SKIPPED sessionId=$sessionId activeSessionId=$latestId alarmExpiry=$alarmExpiry activeExpiry=$latestExpiry now=$now")
+        val claimed = synchronized(SessionStateSynchronization.lock) {
+            val latestId = prefs.getString("flutter.session_id", null)
+            val latestExpiry = if (prefs.contains("flutter.session_expires_at")) {
+                prefs.getLong("flutter.session_expires_at", 0L)
+            } else {
+                0L
+            }
+            val now = System.currentTimeMillis()
+            if (latestId != sessionId || latestExpiry != alarmExpiry || latestExpiry > now) {
+                Log.w(logTag, "SESSION_EXPIRATION_SKIPPED sessionId=$sessionId activeSessionId=$latestId alarmExpiry=$alarmExpiry activeExpiry=$latestExpiry now=$now")
+                false
+            } else {
+                val currentCustomer = prefs.getString(flutterKey("current_customer_username"), null)
+                    ?.trim()
+                    .orEmpty()
+                val currentRole = prefs.getString(flutterKey("current_customer_role"), null)
+                    ?.trim()
+                    ?.lowercase()
+                    .orEmpty()
+
+                val editor = prefs.edit()
+                    .remove("flutter.session_id")
+                    .remove("flutter.session_expires_at")
+                    .putBoolean(flutterKey("session_expired_pending"), true)
+                    .putString(EXPIRED_SESSION_ID_KEY, sessionId)
+                    .putLong(EXPIRED_SESSION_EXPIRY_KEY, alarmExpiry)
+
+                if (currentCustomer.isNotEmpty() && currentRole != "admin") {
+                    editor.putLong(flutterKey("customer_idle_deadline"), now + 60_000L)
+                    editor.remove(flutterKey("current_customer_username"))
+                    editor.remove(flutterKey("current_customer_role"))
+                } else {
+                    editor.remove(flutterKey("customer_idle_deadline"))
+                }
+                if (!editor.commit()) {
+                    Log.e(logTag, "SESSION_EXPIRATION_CLAIM_FAILED sessionId=$sessionId expiry=$alarmExpiry")
+                    false
+                } else {
+                    Log.i(logTag, "SESSION_EXPIRATION_CLAIMED sessionId=$sessionId expiry=$alarmExpiry")
+                    true
+                }
+            }
+        }
+        if (!claimed) {
             return
         }
-        val currentCustomer = prefs.getString(flutterKey("current_customer_username"), null)
-            ?.trim()
-            .orEmpty()
-        val currentRole = prefs.getString(flutterKey("current_customer_role"), null)
-            ?.trim()
-            ?.lowercase()
-            .orEmpty()
-
-        val editor = prefs.edit()
-            .remove("flutter.session_id")
-            .remove("flutter.session_expires_at")
-            .putBoolean(flutterKey("session_expired_pending"), true)
-            .putString(EXPIRED_SESSION_ID_KEY, sessionId)
-            .putLong(EXPIRED_SESSION_EXPIRY_KEY, alarmExpiry)
-
-        if (currentCustomer.isNotEmpty() && currentRole != "admin") {
-            val idleDeadline = System.currentTimeMillis() + 60_000L
-            editor.putLong(flutterKey("customer_idle_deadline"), idleDeadline)
-            editor.remove(flutterKey("current_customer_username"))
-            editor.remove(flutterKey("current_customer_role"))
-        } else {
-            editor.remove(flutterKey("customer_idle_deadline"))
-        }
-        if (!editor.commit()) {
-            Log.e(logTag, "SESSION_EXPIRATION_CLAIM_FAILED sessionId=$sessionId expiry=$alarmExpiry")
-            return
-        }
-        Log.i(logTag, "SESSION_EXPIRATION_CLAIMED sessionId=$sessionId expiry=$alarmExpiry")
 
         cancelSessionAlarms(context, sessionId)
 
@@ -489,6 +504,10 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
     }
 
     private fun removeTasksForPackage(context: Context, targetPackage: String): Boolean {
+        if (targetPackage != context.packageName) {
+            Log.i(logTag, "APP_TASK_REMOVAL_UNAVAILABLE package=$targetPackage reason=ActivityManager exposes only this app's tasks")
+            return false
+        }
         val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
             ?: return false
         var removed = false
@@ -567,7 +586,7 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
                 logTag,
                 "temporarilyHideAndRestorePackage package=$targetPackage hidden=$hidden restored=$restored"
             )
-            hidden
+            hidden && restored
         } catch (error: Exception) {
             Log.w(
                 logTag,
@@ -607,15 +626,16 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
             Handler(Looper.getMainLooper()).postDelayed(
                 {
                     try {
-                        devicePolicyManager.setPackagesSuspended(
+                        val restoreFailures = devicePolicyManager.setPackagesSuspended(
                             adminComponent,
                             arrayOf(targetPackage),
                             false
                         )
-                        Log.d(
-                            logTag,
-                            "Restored suspended package $targetPackage"
-                        )
+                        if (restoreFailures.isEmpty()) {
+                            Log.d(logTag, "Restored suspended package $targetPackage")
+                        } else {
+                            Log.e(logTag, "Failed to restore package suspension package=$targetPackage failures=${restoreFailures.joinToString()}")
+                        }
                     } catch (error: Exception) {
                         Log.w(
                             logTag,

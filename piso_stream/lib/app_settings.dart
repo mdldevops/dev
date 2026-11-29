@@ -1,5 +1,7 @@
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'dart:math' as math;
+
 class AppSettings {
   static const String setupModeKey = 'setup_mode';
   static const String standaloneControllerIpKey = 'standalone_controller_ip';
@@ -25,6 +27,7 @@ class AppSettings {
   static const String currentCustomerRoleKey = 'current_customer_role';
   static const String sessionExpiresAtKey = 'session_expires_at';
   static const String sessionIdKey = 'session_id';
+  static const double sessionCountdownSpeedMultiplier = 1.3;
   static const String returnToMenuOnHomeKey = 'return_to_menu_on_home';
   static const String returnToMenuSessionExpiresAtKey =
       'return_to_menu_session_expires_at';
@@ -68,8 +71,20 @@ class AppSettings {
   static const int defaultControllerSocketPort = 81;
   static const int defaultControllerHttpPort = 80;
   static const String defaultChargerBleNamePrefix = 'PisoCharger';
-  static const String defaultShellyOnUrl =
-      'http://192.168.1.4/relay/0?turn=on';
+
+  static String newSessionId() {
+    final random = math.Random.secure();
+    final bytes = List<int>.generate(16, (_) => random.nextInt(256));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    final hex = bytes
+        .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
+        .join();
+    return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-'
+        '${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20)}';
+  }
+
+  static const String defaultShellyOnUrl = 'http://192.168.1.4/relay/0?turn=on';
   static const String defaultShellyOffUrl =
       'http://192.168.1.4/relay/0?turn=off';
   static const String defaultShellyToggleUrl =

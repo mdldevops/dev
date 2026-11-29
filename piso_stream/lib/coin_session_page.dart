@@ -30,6 +30,8 @@ class CoinSessionPage extends StatefulWidget {
     this.sessionAlreadyStarted = false,
     this.currentCustomerUsername,
     this.currentCustomerRole,
+    this.sessionId,
+    this.sessionExpiresAtMs,
   });
 
   final String businessName;
@@ -40,6 +42,8 @@ class CoinSessionPage extends StatefulWidget {
   final bool sessionAlreadyStarted;
   final String? currentCustomerUsername;
   final String? currentCustomerRole;
+  final String? sessionId;
+  final int? sessionExpiresAtMs;
 
   @override
   State<CoinSessionPage> createState() => _CoinSessionPageState();
@@ -74,6 +78,10 @@ class _CoinSessionPageState extends State<CoinSessionPage>
   bool _isStandaloneMode = false;
   bool _cancelDelayActive = true;
   Timer? _cancelDelayTimer;
+  late String _activeSessionId;
+  int? _expectedSessionExpiryMs;
+  late Duration _lastCommittedSelectedTime;
+  Future<void> _sessionUpdateQueue = Future<void>.value();
 
   @override
   void initState() {
@@ -82,6 +90,9 @@ class _CoinSessionPageState extends State<CoinSessionPage>
     _audioService = AudioService();
     _remainingSeconds = _defaultCountdownSeconds;
     _selectedTime = widget.initialSelectedTime;
+    _lastCommittedSelectedTime = widget.initialSelectedTime;
+    _activeSessionId = widget.sessionId ?? AppSettings.newSessionId();
+    _expectedSessionExpiryMs = widget.sessionExpiresAtMs;
     _showStartPlaying = _selectedTime > Duration.zero;
     _startCountdown();
     _startCancelDelay();
@@ -115,9 +126,7 @@ class _CoinSessionPageState extends State<CoinSessionPage>
       debugPrint('[ChargingMonitor][coin] requesting refresh');
       final result = await _channel.invokeMapMethod<String, dynamic>(
         'refreshChargingMonitor',
-        {
-          'resetDecisionCache': false,
-        },
+        {'resetDecisionCache': false},
       );
       debugPrint(
         '[ChargingMonitor][coin] result=${result ?? <String, dynamic>{}}',
@@ -130,17 +139,14 @@ class _CoinSessionPageState extends State<CoinSessionPage>
   void _startCancelDelay() {
     _cancelDelayTimer?.cancel();
     _cancelDelayActive = true;
-    _cancelDelayTimer = Timer(
-      const Duration(seconds: _cancelDelaySeconds),
-      () {
-        if (!mounted) {
-          return;
-        }
-        setState(() {
-          _cancelDelayActive = false;
-        });
-      },
-    );
+    _cancelDelayTimer = Timer(const Duration(seconds: _cancelDelaySeconds), () {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _cancelDelayActive = false;
+      });
+    });
   }
 
   Future<void> _disposeKiosk({bool releaseSession = false}) async {
@@ -383,7 +389,7 @@ class _CoinSessionPageState extends State<CoinSessionPage>
     }
 
     if (widget.fromMenuPage) {
-      _goToMenuPage();
+      await _goToMenuPage();
       return;
     }
 
@@ -406,7 +412,13 @@ class _CoinSessionPageState extends State<CoinSessionPage>
     );
   }
 
-  void _goToMenuPage() {
+  Future<void> _goToMenuPage() async {
+    await _sessionUpdateQueue;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.reload();
+    final restoredExpiry = prefs.getInt(AppSettings.sessionExpiresAtKey);
+    final restoredId = prefs.getString(AppSettings.sessionIdKey);
+    if (!mounted) return;
     Navigator.of(context).pushReplacement(
       MaterialPageRoute(
         builder: (_) => MenuPage(
@@ -417,6 +429,8 @@ class _CoinSessionPageState extends State<CoinSessionPage>
           currentCustomerUsername: widget.currentCustomerUsername,
           currentCustomerRole: widget.currentCustomerRole,
           isOpenTime: widget.currentCustomerRole == 'admin',
+          sessionId: restoredId ?? _activeSessionId,
+          sessionExpiresAtMs: restoredExpiry ?? _expectedSessionExpiryMs,
         ),
       ),
     );
@@ -462,6 +476,70 @@ class _CoinSessionPageState extends State<CoinSessionPage>
       _cancelDelayActive = false;
     });
     _startCountdown();
+    _queueSessionMonitoringUpdate();
+  }
+
+  void _queueSessionMonitoringUpdate() {
+    if (_selectedTime <= Duration.zero ||
+        widget.currentCustomerRole == 'admin') {
+      return;
+    }
+    final selectedTime = _selectedTime;
+    final sessionId = _activeSessionId;
+    _sessionUpdateQueue = _sessionUpdateQueue.then((_) async {
+      final expectedExpiry = _expectedSessionExpiryMs;
+      final addedTime = selectedTime - _lastCommittedSelectedTime;
+      final extensionMs =
+          (addedTime.inMilliseconds /
+                  AppSettings.sessionCountdownSpeedMultiplier)
+              .round();
+      final now = DateTime.now();
+      final expiresAtMs = expectedExpiry != null
+          ? expectedExpiry + extensionMs
+          : now.millisecondsSinceEpoch +
+                (selectedTime.inMilliseconds /
+                        AppSettings.sessionCountdownSpeedMultiplier)
+                    .round();
+      try {
+        final result = await _channel
+            .invokeMapMethod<String, dynamic>('scheduleSessionMonitoring', {
+              'sessionId': sessionId,
+              'expiresAtMs': expiresAtMs,
+              'expectedSessionId': expectedExpiry == null ? null : sessionId,
+              'expectedExpiresAtMs': expectedExpiry,
+              'warnOneMinuteAtMs':
+                  expiresAtMs - const Duration(seconds: 59).inMilliseconds,
+              'warnTwentySecondsAtMs':
+                  expiresAtMs - const Duration(seconds: 20).inMilliseconds,
+            });
+        if (result == null || result['sessionId'] != sessionId) {
+          throw StateError('Native session update returned no confirmation.');
+        }
+        _expectedSessionExpiryMs =
+            (result['expiresAtMs'] as num?)?.toInt() ?? expiresAtMs;
+        _lastCommittedSelectedTime = selectedTime;
+        debugPrint(
+          '[PisoSession] coin extension committed sessionId=$sessionId expiresAtMs=$_expectedSessionExpiryMs',
+        );
+      } on PlatformException catch (error) {
+        debugPrint(
+          '[PisoSession] coin extension rejected sessionId=$sessionId: ${error.message}',
+        );
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                'Unable to save session time. Please contact an attendant.',
+              ),
+            ),
+          );
+        }
+      } catch (error) {
+        debugPrint(
+          '[PisoSession] coin extension failed sessionId=$sessionId: $error',
+        );
+      }
+    });
   }
 
   String _formatSessionTime(Duration duration) {
@@ -515,7 +593,7 @@ class _CoinSessionPageState extends State<CoinSessionPage>
 
     if (!mounted) return;
 
-    _goToMenuPage();
+    await _goToMenuPage();
   }
 
   @override
@@ -792,7 +870,6 @@ class _CountdownRing extends StatelessWidget {
       ),
     );
   }
-
 }
 
 class _SessionBackground extends StatelessWidget {

@@ -452,23 +452,52 @@ class MainActivity : FlutterActivity() {
                     "scheduleSessionMonitoring" -> {
                         val sessionId = call.argument<String>("sessionId")
                         val expiresAtMs = call.argument<Long>("expiresAtMs")
+                        val expectedSessionId = call.argument<String>("expectedSessionId")
+                        val expectedExpiresAtMs = call.argument<Long>("expectedExpiresAtMs")
                         val warnOneMinuteAtMs = call.argument<Long>("warnOneMinuteAtMs")
                         val warnTwentySecondsAtMs = call.argument<Long>("warnTwentySecondsAtMs")
                         if (sessionId.isNullOrBlank() || expiresAtMs == null) {
                             result.error("INVALID_SESSION", "sessionId and expiresAtMs are required.", null)
                         } else {
-                            scheduleSessionMonitoring(
-                                sessionId = sessionId,
-                                expiresAtMs = expiresAtMs,
-                                warnOneMinuteAtMs = warnOneMinuteAtMs,
-                                warnTwentySecondsAtMs = warnTwentySecondsAtMs
-                            )
-                            result.success(null)
+                            try {
+                                val updatedExpiry = scheduleSessionMonitoring(
+                                    sessionId = sessionId,
+                                    expiresAtMs = expiresAtMs,
+                                    expectedSessionId = expectedSessionId,
+                                    expectedExpiresAtMs = expectedExpiresAtMs,
+                                    warnOneMinuteAtMs = warnOneMinuteAtMs,
+                                    warnTwentySecondsAtMs = warnTwentySecondsAtMs
+                                )
+                                result.success(
+                                    mapOf(
+                                        "sessionId" to sessionId,
+                                        "expiresAtMs" to updatedExpiry
+                                    )
+                                )
+                            } catch (error: IllegalStateException) {
+                                result.error("SESSION_STATE_CONFLICT", error.message, null)
+                            } catch (error: Exception) {
+                                Log.e(logTag, "Unable to schedule session monitoring", error)
+                                result.error("SESSION_SCHEDULE_FAILED", error.message, null)
+                            }
                         }
                     }
                     "cancelSessionMonitoring" -> {
-                        cancelSessionMonitoring()
+                        cancelSessionMonitoring(call.argument<String>("sessionId"))
                         result.success(null)
+                    }
+                    "clearSessionMonitoring" -> {
+                        val expectedSessionId = call.argument<String>("sessionId")
+                        val expectedExpiresAtMs = call.argument<Long>("expiresAtMs")
+                        if (clearSessionMonitoring(expectedSessionId, expectedExpiresAtMs)) {
+                            result.success(true)
+                        } else {
+                            result.error(
+                                "SESSION_STATE_CONFLICT",
+                                "Session changed before it could be cleared.",
+                                null
+                            )
+                        }
                     }
                     "canDrawTimeOverlay" -> {
                         result.success(Settings.canDrawOverlays(this))
@@ -1731,13 +1760,31 @@ class MainActivity : FlutterActivity() {
     private fun scheduleSessionMonitoring(
         sessionId: String,
         expiresAtMs: Long,
+        expectedSessionId: String?,
+        expectedExpiresAtMs: Long?,
         warnOneMinuteAtMs: Long?,
         warnTwentySecondsAtMs: Long?
-    ) {
+    ): Long = synchronized(SessionStateSynchronization.lock) {
         val prefs = getSharedPreferences(flutterPrefsName, Context.MODE_PRIVATE)
         val previousSessionId = prefs.getString(sessionIdPrefKey, null)
+        val previousExpiresAtMs = if (prefs.contains(sessionExpiresAtPrefKey)) {
+            prefs.getLong(sessionExpiresAtPrefKey, 0L)
+        } else {
+            null
+        }
         Log.i(logTag, "SESSION_MONITORING_SCHEDULE requested sessionId=$sessionId previousSessionId=$previousSessionId expiresAtMs=$expiresAtMs warnOneMinuteAtMs=$warnOneMinuteAtMs warnTwentySecondsAtMs=$warnTwentySecondsAtMs")
-        cancelSessionMonitoring(previousSessionId)
+        if (previousSessionId != expectedSessionId || previousExpiresAtMs != expectedExpiresAtMs) {
+            throw IllegalStateException(
+                "Expected session state changed: expectedId=$expectedSessionId " +
+                    "expectedExpiry=$expectedExpiresAtMs actualId=$previousSessionId " +
+                    "actualExpiry=$previousExpiresAtMs"
+            )
+        }
+        if (expiresAtMs <= System.currentTimeMillis()) {
+            throw IllegalStateException("New session expiry must be in the future.")
+        }
+        val alarmManager = getSystemService(AlarmManager::class.java)
+            ?: throw IllegalStateException("AlarmManager is unavailable.")
         val persisted = prefs.edit()
             .putString(sessionIdPrefKey, sessionId)
             .putLong(sessionExpiresAtPrefKey, expiresAtMs)
@@ -1746,63 +1793,108 @@ class MainActivity : FlutterActivity() {
             .remove(expiredSessionExpiryPrefKey)
             .commit()
         if (!persisted) {
-            Log.e(logTag, "SESSION_ALARM_SCHEDULE_ABORTED sessionId=$sessionId expiry=$expiresAtMs reason=prefs_commit_failed")
-            return
+            throw IllegalStateException("Unable to persist the updated session deadline.")
         }
         Log.i(logTag, "SESSION_MONITORING_PERSISTED sessionId=$sessionId expiresAtMs=$expiresAtMs")
-        val alarmManager = getSystemService(AlarmManager::class.java) ?: return
+        if (previousSessionId != null && previousSessionId != sessionId) {
+            cancelSessionAlarms(alarmManager, previousSessionId)
+        }
         val now = System.currentTimeMillis()
 
+        val oneMinuteIntent = buildSessionAlarmPendingIntent(
+            requestCode = sessionWarnOneMinuteRequestCode,
+            action = KioskSessionAlarmReceiver.ACTION_WARN_ONE_MINUTE,
+            sessionId = sessionId,
+            expiresAtMs = expiresAtMs,
+            title = "Less than 1 minute remaining",
+            body = "Your session is almost over. Insert coins now if you want to continue."
+        )
         if (warnOneMinuteAtMs != null && warnOneMinuteAtMs > now) {
             alarmManager.setExactAndAllowWhileIdle(
                 AlarmManager.RTC_WAKEUP,
                 warnOneMinuteAtMs,
-                buildSessionAlarmPendingIntent(
-                    requestCode = sessionWarnOneMinuteRequestCode,
-                    action = KioskSessionAlarmReceiver.ACTION_WARN_ONE_MINUTE,
-                    sessionId = sessionId,
-                    expiresAtMs = expiresAtMs,
-                    title = "Less than 1 minute remaining",
-                    body = "Your session is almost over. Insert coins now if you want to continue."
-                )
+                oneMinuteIntent
             )
+        } else {
+            alarmManager.cancel(oneMinuteIntent)
         }
 
+        val twentySecondIntent = buildSessionAlarmPendingIntent(
+            requestCode = sessionWarnTwentySecondsRequestCode,
+            action = KioskSessionAlarmReceiver.ACTION_WARN_TWENTY_SECONDS,
+            sessionId = sessionId,
+            expiresAtMs = expiresAtMs,
+            title = "20 seconds remaining",
+            body = "Returning to launcher. Insert coins now if you want to continue your session."
+        )
         if (warnTwentySecondsAtMs != null && warnTwentySecondsAtMs > now) {
             alarmManager.setExactAndAllowWhileIdle(
                 AlarmManager.RTC_WAKEUP,
                 warnTwentySecondsAtMs,
-                buildSessionAlarmPendingIntent(
-                    requestCode = sessionWarnTwentySecondsRequestCode,
-                    action = KioskSessionAlarmReceiver.ACTION_WARN_TWENTY_SECONDS,
-                    sessionId = sessionId,
-                    expiresAtMs = expiresAtMs,
-                    title = "20 seconds remaining",
-                    body = "Returning to launcher. Insert coins now if you want to continue your session."
-                )
+                twentySecondIntent
             )
+        } else {
+            alarmManager.cancel(twentySecondIntent)
         }
 
-        if (expiresAtMs > now) {
-            alarmManager.setExactAndAllowWhileIdle(
-                AlarmManager.RTC_WAKEUP,
-                expiresAtMs,
-                buildSessionAlarmPendingIntent(
-                    requestCode = sessionExpiredRequestCode,
-                    action = KioskSessionAlarmReceiver.ACTION_SESSION_EXPIRED,
-                    sessionId = sessionId,
-                    expiresAtMs = expiresAtMs
-                )
-            )
-            Log.i(logTag, "SESSION_EXPIRATION_ALARM_SCHEDULED sessionId=$sessionId expiresAtMs=$expiresAtMs")
+        val expirationIntent = buildSessionAlarmPendingIntent(
+            requestCode = sessionExpiredRequestCode,
+            action = KioskSessionAlarmReceiver.ACTION_SESSION_EXPIRED,
+            sessionId = sessionId,
+            expiresAtMs = expiresAtMs
+        )
+        alarmManager.setExactAndAllowWhileIdle(
+            AlarmManager.RTC_WAKEUP,
+            expiresAtMs,
+            expirationIntent
+        )
+        Log.i(logTag, "SESSION_EXPIRATION_ALARM_SCHEDULED sessionId=$sessionId expiresAtMs=$expiresAtMs")
+        expiresAtMs
+    }
+
+    private fun clearSessionMonitoring(
+        expectedSessionId: String?,
+        expectedExpiresAtMs: Long?
+    ): Boolean = synchronized(SessionStateSynchronization.lock) {
+        val prefs = getSharedPreferences(flutterPrefsName, Context.MODE_PRIVATE)
+        val currentSessionId = prefs.getString(sessionIdPrefKey, null)
+        val currentExpiry = if (prefs.contains(sessionExpiresAtPrefKey)) {
+            prefs.getLong(sessionExpiresAtPrefKey, 0L)
+        } else {
+            null
         }
+        if (currentSessionId != null &&
+            (currentSessionId != expectedSessionId || currentExpiry != expectedExpiresAtMs)
+        ) {
+            Log.w(logTag, "SESSION_CLEAR_STALE expectedId=$expectedSessionId expectedExpiry=$expectedExpiresAtMs currentId=$currentSessionId currentExpiry=$currentExpiry")
+            return@synchronized false
+        }
+
+        val alarmManager = getSystemService(AlarmManager::class.java)
+            ?: return@synchronized false
+        cancelSessionAlarms(alarmManager, currentSessionId ?: expectedSessionId)
+        if (currentSessionId == null) {
+            return@synchronized true
+        }
+        val cleared = prefs.edit()
+            .remove(sessionIdPrefKey)
+            .remove(sessionExpiresAtPrefKey)
+            .commit()
+        Log.i(logTag, "SESSION_STATE_CLEARED sessionId=$currentSessionId success=$cleared")
+        cleared
     }
 
     private fun cancelSessionMonitoring(sessionId: String? = getSharedPreferences(
         flutterPrefsName, Context.MODE_PRIVATE
     ).getString(sessionIdPrefKey, null)) {
-        stopRemainingTimeOverlay()
-        val alarmManager = getSystemService(AlarmManager::class.java) ?: return
+        synchronized(SessionStateSynchronization.lock) {
+            stopRemainingTimeOverlay()
+            val alarmManager = getSystemService(AlarmManager::class.java) ?: return
+            cancelSessionAlarms(alarmManager, sessionId)
+        }
+    }
+
+    private fun cancelSessionAlarms(alarmManager: AlarmManager, sessionId: String?) {
         if (sessionId.isNullOrBlank()) return
         alarmManager.cancel(
             buildSessionAlarmPendingIntent(
@@ -1921,13 +2013,13 @@ class MainActivity : FlutterActivity() {
         }
 
         val revokedFromLockTask = revokePackageFromLockTaskAllowlistForReturn()
-        var closeApplied = false
+        var policyApplied = false
         val closeResults = targetPackages.map { targetPackage ->
             val suspendedByPolicy = temporarilySuspendAndRestorePackage(targetPackage)
             val hiddenByPolicy = temporarilyHideAndRestorePackage(targetPackage)
-            val forceStopped = aggressivelyForceStopPackage(targetPackage)
-            closeApplied = closeApplied || suspendedByPolicy || hiddenByPolicy || forceStopped
-            "$targetPackage[suspend=$suspendedByPolicy hide=$hiddenByPolicy force=$forceStopped]"
+            val taskRemoved = aggressivelyForceStopPackage(targetPackage)
+            policyApplied = policyApplied || suspendedByPolicy || hiddenByPolicy || taskRemoved
+            "$targetPackage[suspend=$suspendedByPolicy hide=$hiddenByPolicy taskRemoved=$taskRemoved]"
         }
         val debugSummary =
             "pkgs=${closeResults.joinToString(",")} revoke=$revokedFromLockTask"
@@ -1937,8 +2029,8 @@ class MainActivity : FlutterActivity() {
             .putString("flutter.native_close_debug", debugSummary)
             .apply()
 
-        Log.d(logTag, "closeCurrentOpenAppBeforeReturn $debugSummary")
-        if (closeApplied) {
+        Log.d(logTag, "closeCurrentOpenAppBeforeReturn policyApplied=$policyApplied $debugSummary")
+        if (policyApplied) {
             prefs.edit().remove(lastLaunchedAppKey).apply()
         } else {
             Log.d(logTag, "Retaining fallback package for retry: $fallbackPackage")
@@ -2032,7 +2124,7 @@ class MainActivity : FlutterActivity() {
                 logTag,
                 "temporarilyHideAndRestorePackage package=$targetPackage hidden=$hidden restored=$restored"
             )
-            hidden || restored
+            hidden && restored
         } catch (error: Exception) {
             Log.w(logTag, "Failed to hide/unhide package $targetPackage: ${error.message}")
             false
@@ -2046,12 +2138,20 @@ class MainActivity : FlutterActivity() {
 
         val dpm = devicePolicyManager ?: return false
         return try {
-            dpm.setPackagesSuspended(adminComponent, arrayOf(targetPackage), true)
+            val failedPackages = dpm.setPackagesSuspended(adminComponent, arrayOf(targetPackage), true)
+            if (failedPackages.isNotEmpty()) {
+                Log.w(logTag, "Package suspend failed package=$targetPackage failures=${failedPackages.joinToString()}")
+                return false
+            }
             Handler(Looper.getMainLooper()).postDelayed(
                 {
                     try {
-                        dpm.setPackagesSuspended(adminComponent, arrayOf(targetPackage), false)
-                        Log.d(logTag, "Restored suspended package $targetPackage")
+                        val restoreFailures = dpm.setPackagesSuspended(adminComponent, arrayOf(targetPackage), false)
+                        if (restoreFailures.isEmpty()) {
+                            Log.d(logTag, "Restored suspended package $targetPackage")
+                        } else {
+                            Log.e(logTag, "Failed to restore package suspension package=$targetPackage failures=${restoreFailures.joinToString()}")
+                        }
                     } catch (error: Exception) {
                         Log.w(
                             logTag,
@@ -2902,11 +3002,11 @@ class MainActivity : FlutterActivity() {
             return false
         }
 
-        val forceStopped = aggressivelyForceStopPackage(targetPackageName)
-        val resetSucceeded = forceStopped
+        val stopPolicyApplied = aggressivelyForceStopPackage(targetPackageName)
+        val resetSucceeded = stopPolicyApplied
         Log.d(
             logTag,
-            "Deep freeze stop package=$targetPackageName forceStopped=$forceStopped " +
+            "Deep freeze stop package=$targetPackageName stopPolicyApplied=$stopPolicyApplied " +
                 "resetSucceeded=$resetSucceeded"
         )
         return resetSucceeded
@@ -2947,18 +3047,11 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun killBackgroundProcess(targetPackageName: String) {
-        val activityManager = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-            ?: return
-        try {
-            activityManager.killBackgroundProcesses(targetPackageName)
-            Log.d(logTag, "Requested background kill for $targetPackageName")
-        } catch (error: Exception) {
-            Log.w(logTag, "Unable to kill background process for $targetPackageName", error)
-        }
-    }
-
     private fun removeTasksForPackage(targetPackageName: String) {
+        if (targetPackageName != packageName) {
+            Log.i(logTag, "APP_TASK_REMOVAL_UNAVAILABLE package=$targetPackageName reason=ActivityManager exposes only this app's tasks")
+            return
+        }
         val activityManager = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
             ?: return
 
@@ -2977,8 +3070,10 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun aggressivelyForceStopPackage(targetPackageName: String): Boolean {
-        removeTasksForPackage(targetPackageName)
-        killBackgroundProcess(targetPackageName)
+        if (targetPackageName != packageName) {
+            Log.i(logTag, "EXTERNAL_APP_NOT_FORCE_STOPPED package=$targetPackageName reason=unsupported app task/process access")
+            return false
+        }
         return removeTaskForPackage(targetPackageName)
     }
 

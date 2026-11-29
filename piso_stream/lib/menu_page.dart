@@ -29,6 +29,8 @@ class MenuPage extends StatefulWidget {
     this.currentCustomerUsername,
     this.currentCustomerRole,
     this.isOpenTime = false,
+    this.sessionId,
+    this.sessionExpiresAtMs,
   });
 
   final String businessName;
@@ -38,6 +40,8 @@ class MenuPage extends StatefulWidget {
   final String? currentCustomerUsername;
   final String? currentCustomerRole;
   final bool isOpenTime;
+  final String? sessionId;
+  final int? sessionExpiresAtMs;
 
   @override
   State<MenuPage> createState() => _MenuPageState();
@@ -49,7 +53,8 @@ class _MenuPageState extends State<MenuPage> {
   );
   static const int _firstSessionWarningSeconds = 59;
   static const int _secondSessionWarningSeconds = 20;
-  static const double _sessionCountdownSpeedMultiplier = 1.3;
+  static const double _sessionCountdownSpeedMultiplier =
+      AppSettings.sessionCountdownSpeedMultiplier;
 
   Duration _remainingTime = Duration.zero;
   Timer? _timer;
@@ -95,12 +100,7 @@ class _MenuPageState extends State<MenuPage> {
     super.initState();
     WidgetsBinding.instance.addObserver(_lifecycleObserver);
     _remainingTime = _scaleSessionDuration(widget.initialSessionTime);
-    _sessionExpiresAt = widget.isOpenTime
-        ? null
-        : DateTime.now().add(_remainingTime);
-    if (!widget.isOpenTime) {
-      _sessionId = _createSessionId();
-    }
+    _sessionExpiresAt = null;
     _sentOneMinuteWarning =
         _remainingTime.inSeconds < _firstSessionWarningSeconds;
     _sentTwentySecondWarning =
@@ -120,7 +120,6 @@ class _MenuPageState extends State<MenuPage> {
   void dispose() {
     WidgetsBinding.instance.removeObserver(_lifecycleObserver);
     _timer?.cancel();
-    unawaited(_cancelSessionMonitoring());
     unawaited(_cancelSessionWarningNotification());
     super.dispose();
   }
@@ -150,6 +149,7 @@ class _MenuPageState extends State<MenuPage> {
 
   Future<void> _initializeSessionState() async {
     final prefs = await SharedPreferences.getInstance();
+    await prefs.reload();
     _setupMode =
         prefs.getString(AppSettings.setupModeKey) ??
         AppSettings.setupModeServer;
@@ -157,19 +157,21 @@ class _MenuPageState extends State<MenuPage> {
       prefs.getString(AppSettings.chargerRelayPinKey) ?? '26',
     );
     _restoreSessionExpiryFromPrefs(prefs);
-    _sessionId = prefs.getString(AppSettings.sessionIdKey) ?? _sessionId;
-    _sessionId ??= _createSessionId();
-    if (!widget.isOpenTime && _sessionExpiresAt != null) {
-      await prefs.setInt(
-        AppSettings.sessionExpiresAtKey,
-        _sessionExpiresAt!.millisecondsSinceEpoch,
-      );
-      await prefs.setString(AppSettings.sessionIdKey, _sessionId!);
+    final persistedSessionId = prefs.getString(AppSettings.sessionIdKey);
+    final hasPersistedSession =
+        prefs.getInt(AppSettings.sessionExpiresAtKey) != null;
+    if (hasPersistedSession) {
+      _sessionId =
+          persistedSessionId ?? widget.sessionId ?? AppSettings.newSessionId();
+    } else if (!widget.isOpenTime) {
+      _sessionId = AppSettings.newSessionId();
+      _sessionExpiresAt = null;
+      _remainingTime = Duration.zero;
     }
     if (!_isStandaloneMode) {
       _deviceId = await DeviceIdentityService.getOrCreateDeviceId();
     }
-    if (!widget.isOpenTime) {
+    if (!widget.isOpenTime && hasPersistedSession) {
       await _scheduleSessionMonitoring();
     }
     await DeviceStateSyncService.instance.syncNow();
@@ -216,7 +218,18 @@ class _MenuPageState extends State<MenuPage> {
 
   Future<void> _goToMainPage({bool scheduleReset = false}) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(AppSettings.sessionExpiresAtKey);
+    await prefs.reload();
+    try {
+      await _channel.invokeMethod<bool>('clearSessionMonitoring', {
+        'sessionId': _sessionId,
+        'expiresAtMs': _sessionExpiresAt?.millisecondsSinceEpoch,
+      });
+      await prefs.reload();
+    } on PlatformException catch (error) {
+      debugPrint(
+        '[PisoSession] clearSessionMonitoring failed: ${error.message}',
+      );
+    }
     await prefs.remove(AppSettings.returnToMenuOnHomeKey);
     await prefs.remove(AppSettings.returnToMenuSessionExpiresAtKey);
 
@@ -328,48 +341,47 @@ class _MenuPageState extends State<MenuPage> {
     );
     final warnTwentySecondsAt = expiresAt.subtract(const Duration(seconds: 20));
     final prefs = await SharedPreferences.getInstance();
-    final sessionId = _sessionId ?? _createSessionId();
+    await prefs.reload();
+    final sessionId = _sessionId ?? AppSettings.newSessionId();
     _sessionId = sessionId;
-    await prefs.setInt(
-      AppSettings.sessionExpiresAtKey,
-      expiresAt.millisecondsSinceEpoch,
-    );
-    await prefs.setString(AppSettings.sessionIdKey, sessionId);
 
     try {
-      await _channel.invokeMethod<void>('scheduleSessionMonitoring', {
-        'sessionId': sessionId,
-        'expiresAtMs': expiresAt.millisecondsSinceEpoch,
-        'warnOneMinuteAtMs': warnOneMinuteAt.isAfter(now)
-            ? warnOneMinuteAt.millisecondsSinceEpoch
-            : null,
-        'warnTwentySecondsAtMs': warnTwentySecondsAt.isAfter(now)
-            ? warnTwentySecondsAt.millisecondsSinceEpoch
-            : null,
-      });
-    } on PlatformException {
-      // Best effort only.
+      final result = await _channel.invokeMapMethod<String, dynamic>(
+        'scheduleSessionMonitoring',
+        {
+          'sessionId': sessionId,
+          'expiresAtMs': expiresAt.millisecondsSinceEpoch,
+          'expectedSessionId': prefs.getString(AppSettings.sessionIdKey),
+          'expectedExpiresAtMs': prefs.getInt(AppSettings.sessionExpiresAtKey),
+          'warnOneMinuteAtMs': warnOneMinuteAt.isAfter(now)
+              ? warnOneMinuteAt.millisecondsSinceEpoch
+              : null,
+          'warnTwentySecondsAtMs': warnTwentySecondsAt.isAfter(now)
+              ? warnTwentySecondsAt.millisecondsSinceEpoch
+              : null,
+        },
+      );
+      if (result == null || result['sessionId'] != sessionId) {
+        throw StateError('Native session state was not updated.');
+      }
+      await prefs.reload();
+    } on PlatformException catch (error) {
+      debugPrint(
+        '[PisoSession] schedule rejected sessionId=$sessionId: ${error.message}',
+      );
+    } on StateError catch (error) {
+      debugPrint('[PisoSession] schedule failed sessionId=$sessionId: $error');
     }
   }
 
   Future<void> _cancelSessionMonitoring() async {
     try {
-      await _channel.invokeMethod<void>('cancelSessionMonitoring');
-    } on PlatformException {
-      // Best effort only.
+      await _channel.invokeMethod<void>('cancelSessionMonitoring', {
+        'sessionId': _sessionId,
+      });
+    } on PlatformException catch (error) {
+      debugPrint('[PisoSession] cancel monitoring failed: ${error.message}');
     }
-  }
-
-  String _createSessionId() {
-    final random = math.Random.secure();
-    final bytes = List<int>.generate(16, (_) => random.nextInt(256));
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    final hex = bytes
-        .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
-        .join();
-    return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-'
-        '${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20)}';
   }
 
   Future<void> _handleResumeChecks() async {
@@ -384,6 +396,7 @@ class _MenuPageState extends State<MenuPage> {
     }
 
     final prefs = await SharedPreferences.getInstance();
+    await prefs.reload();
     final didExpire =
         prefs.getBool(AppSettings.sessionExpiredPendingKey) ?? false;
     if (didExpire) {
@@ -452,19 +465,6 @@ class _MenuPageState extends State<MenuPage> {
         : DateTime.fromMillisecondsSinceEpoch(storedExpiryMillis);
 
     if (storedExpiry != null) {
-      final currentExpiry = _sessionExpiresAt;
-      final normalizedCurrent = currentExpiry?.difference(DateTime.now());
-      final shouldKeepCurrentExpiry =
-          currentExpiry != null &&
-          normalizedCurrent != null &&
-          !normalizedCurrent.isNegative &&
-          currentExpiry.isAfter(storedExpiry);
-
-      if (shouldKeepCurrentExpiry) {
-        _remainingTime = normalizedCurrent;
-        return;
-      }
-
       _sessionExpiresAt = storedExpiry;
       final normalized = storedExpiry.difference(DateTime.now());
       _remainingTime = normalized.isNegative ? Duration.zero : normalized;
@@ -758,11 +758,7 @@ class _MenuPageState extends State<MenuPage> {
 
     try {
       await _cancelSessionWarningNotification();
-      await _cancelSessionMonitoring();
       await _clearReturnToMenuOnHome();
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.remove(AppSettings.sessionExpiresAtKey);
-
       if (_isStandaloneMode) {
         final launcherDeviceId =
             await DeviceIdentityService.getOrCreateDeviceId();
@@ -859,6 +855,8 @@ class _MenuPageState extends State<MenuPage> {
             sessionAlreadyStarted: true,
             currentCustomerUsername: _currentCustomerUsername,
             currentCustomerRole: _currentCustomerRole,
+            sessionId: _sessionId,
+            sessionExpiresAtMs: _sessionExpiresAt?.millisecondsSinceEpoch,
           ),
         ),
       );
