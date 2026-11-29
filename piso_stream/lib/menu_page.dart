@@ -774,6 +774,7 @@ class _MenuPageState extends State<MenuPage> {
     }
 
     var coinPageActivitySet = false;
+    var handedOffToCoinPage = false;
     try {
       await _cancelSessionWarningNotification();
       await _clearReturnToMenuOnHome();
@@ -909,7 +910,7 @@ class _MenuPageState extends State<MenuPage> {
       }
 
       if (!mounted) return;
-      await Navigator.of(context).pushReplacement(
+      final navigation = Navigator.of(context).pushReplacement(
         MaterialPageRoute(
           builder: (_) => CoinSessionPage(
             businessName: widget.businessName,
@@ -925,8 +926,10 @@ class _MenuPageState extends State<MenuPage> {
           ),
         ),
       );
+      handedOffToCoinPage = true;
+      await navigation;
     } finally {
-      if (coinPageActivitySet) {
+      if (coinPageActivitySet && !handedOffToCoinPage) {
         await _setCoinSessionActivity(false);
       }
       if (mounted) {

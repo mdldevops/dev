@@ -79,6 +79,8 @@ class _CoinSessionPageState extends State<CoinSessionPage>
   bool _cancelDelayActive = true;
   Timer? _cancelDelayTimer;
   Timer? _coinSessionLeaseTimer;
+  int _coinActivityRevision = 0;
+  Future<void> _coinActivityQueue = Future<void>.value();
   late String _activeSessionId;
   int? _expectedSessionExpiryMs;
   late Duration _lastCommittedSelectedTime;
@@ -130,30 +132,38 @@ class _CoinSessionPageState extends State<CoinSessionPage>
     }
   }
 
-  Future<void> _setCoinSessionActivity(bool active) async {
-    if (widget.currentCustomerRole == 'admin') return;
+  Future<void> _setCoinSessionActivity(bool active) {
+    if (widget.currentCustomerRole == 'admin') return Future<void>.value();
+
+    final revision = ++_coinActivityRevision;
     if (!active) _coinSessionLeaseTimer?.cancel();
-    try {
-      final updated = await _channel.invokeMethod<bool>(
-        'setCoinSessionActive',
-        {'active': active, 'sessionId': _activeSessionId},
-      );
-      debugPrint(
-        '[PisoSession] coin page active=$active sessionId=$_activeSessionId accepted=$updated',
-      );
-      if (active && updated == true && mounted) {
-        _coinSessionLeaseTimer?.cancel();
-        _coinSessionLeaseTimer = Timer.periodic(const Duration(seconds: 10), (
-          _,
-        ) {
-          unawaited(_setCoinSessionActivity(true));
-        });
+
+    final operation = _coinActivityQueue.then((_) async {
+      if (revision != _coinActivityRevision) return;
+      try {
+        final updated = await _channel.invokeMethod<bool>(
+          'setCoinSessionActive',
+          {'active': active, 'sessionId': _activeSessionId},
+        );
+        debugPrint(
+          '[PisoSession] coin page active=$active sessionId=$_activeSessionId revision=$revision accepted=$updated',
+        );
+        if (revision != _coinActivityRevision) return;
+        if (active && updated == true && mounted) {
+          _coinSessionLeaseTimer?.cancel();
+          _coinSessionLeaseTimer = Timer.periodic(
+            const Duration(seconds: 10),
+            (_) => unawaited(_setCoinSessionActivity(true)),
+          );
+        }
+      } catch (error) {
+        debugPrint(
+          '[PisoSession] coin page activity update failed active=$active sessionId=$_activeSessionId revision=$revision: $error',
+        );
       }
-    } on PlatformException catch (error) {
-      debugPrint(
-        '[PisoSession] coin page activity update failed active=$active sessionId=$_activeSessionId: ${error.message}',
-      );
-    }
+    });
+    _coinActivityQueue = operation;
+    return operation;
   }
 
   Future<void> _refreshChargingMonitor() async {
