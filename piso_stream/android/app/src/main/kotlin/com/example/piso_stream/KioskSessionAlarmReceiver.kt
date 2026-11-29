@@ -30,6 +30,7 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
         const val ACTION_SESSION_EXPIRED = "com.example.piso_stream.SESSION_EXPIRED"
         const val EXTRA_TITLE = "title"
         const val EXTRA_BODY = "body"
+        const val EXTRA_SESSION_ID = "session_id"
         const val SESSION_ALERT_CHANNEL_ID = "session_alerts"
         const val SESSION_ALERT_NOTIFICATION_ID = 3101
         const val SESSION_EXPIRED_CHANNEL_ID = "session_expired_alerts"
@@ -42,6 +43,13 @@ class KioskSessionAlarmReceiver : BroadcastReceiver() {
     private val logTag = "PisoStreamKiosk"
 
     override fun onReceive(context: Context, intent: Intent) {
+        val alarmSessionId = intent.getStringExtra(EXTRA_SESSION_ID)
+        val prefs = context.getSharedPreferences(FLUTTER_PREFS_NAME, Context.MODE_PRIVATE)
+        val activeSessionId = prefs.getString("flutter.session_id", null)
+        if (alarmSessionId.isNullOrBlank() || alarmSessionId != activeSessionId) {
+            Log.w(logTag, "SESSION_ALARM_STALE action=${intent.action} alarmSessionId=$alarmSessionId activeSessionId=$activeSessionId")
+            return
+        }
         if (context.getSystemService(UserManager::class.java)?.isUserUnlocked != true) {
             Log.d(logTag, "Deferring session alarm handling: user locked")
             return

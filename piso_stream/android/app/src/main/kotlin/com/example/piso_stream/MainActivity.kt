@@ -148,6 +148,7 @@ class MainActivity : FlutterActivity() {
     private val flutterPrefsName = "FlutterSharedPreferences"
     private val currentCustomerRolePrefKey = "flutter.current_customer_role"
     private val sessionExpiresAtPrefKey = "flutter.session_expires_at"
+    private val sessionIdPrefKey = "flutter.session_id"
     private val kioskModeEnabledPrefKey = "flutter.kiosk_mode_enabled"
     private val audioVolumePrefKey = "flutter.audio_volume"
     private val userAudioVolumePrefKey = "flutter.user_audio_volume"
@@ -445,13 +446,15 @@ class MainActivity : FlutterActivity() {
                         result.success(null)
                     }
                     "scheduleSessionMonitoring" -> {
+                        val sessionId = call.argument<String>("sessionId")
                         val expiresAtMs = call.argument<Long>("expiresAtMs")
                         val warnOneMinuteAtMs = call.argument<Long>("warnOneMinuteAtMs")
                         val warnTwentySecondsAtMs = call.argument<Long>("warnTwentySecondsAtMs")
-                        if (expiresAtMs == null) {
-                            result.error("INVALID_EXPIRES_AT", "expiresAtMs is required.", null)
+                        if (sessionId.isNullOrBlank() || expiresAtMs == null) {
+                            result.error("INVALID_SESSION", "sessionId and expiresAtMs are required.", null)
                         } else {
                             scheduleSessionMonitoring(
+                                sessionId = sessionId,
                                 expiresAtMs = expiresAtMs,
                                 warnOneMinuteAtMs = warnOneMinuteAtMs,
                                 warnTwentySecondsAtMs = warnTwentySecondsAtMs
@@ -1698,11 +1701,16 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun scheduleSessionMonitoring(
+        sessionId: String,
         expiresAtMs: Long,
         warnOneMinuteAtMs: Long?,
         warnTwentySecondsAtMs: Long?
     ) {
-        cancelSessionMonitoring()
+        val prefs = getSharedPreferences(flutterPrefsName, Context.MODE_PRIVATE)
+        val previousSessionId = prefs.getString(sessionIdPrefKey, null)
+        cancelSessionMonitoring(previousSessionId)
+        prefs.edit().putString(sessionIdPrefKey, sessionId)
+            .putLong(sessionExpiresAtPrefKey, expiresAtMs).apply()
         val alarmManager = getSystemService(AlarmManager::class.java) ?: return
         val now = System.currentTimeMillis()
 
@@ -1713,6 +1721,7 @@ class MainActivity : FlutterActivity() {
                 buildSessionAlarmPendingIntent(
                     requestCode = sessionWarnOneMinuteRequestCode,
                     action = KioskSessionAlarmReceiver.ACTION_WARN_ONE_MINUTE,
+                    sessionId = sessionId,
                     title = "Less than 1 minute remaining",
                     body = "Your session is almost over. Insert coins now if you want to continue."
                 )
@@ -1726,6 +1735,7 @@ class MainActivity : FlutterActivity() {
                 buildSessionAlarmPendingIntent(
                     requestCode = sessionWarnTwentySecondsRequestCode,
                     action = KioskSessionAlarmReceiver.ACTION_WARN_TWENTY_SECONDS,
+                    sessionId = sessionId,
                     title = "20 seconds remaining",
                     body = "Returning to launcher. Insert coins now if you want to continue your session."
                 )
@@ -1737,6 +1747,7 @@ class MainActivity : FlutterActivity() {
                 warnTwentySecondsAtMs,
                 buildReturnToLauncherPendingIntent(
                     requestCode = sessionWarnTwentySecondsRequestCode + 100,
+                    sessionId = sessionId,
                     sessionExpired = false, // This is a warning, not an expiry
                     enforceCloseReturn = true
                 )
@@ -1750,6 +1761,7 @@ class MainActivity : FlutterActivity() {
                 buildSessionAlarmPendingIntent(
                     requestCode = sessionExpiredRequestCode,
                     action = KioskSessionAlarmReceiver.ACTION_SESSION_EXPIRED
+                    ,sessionId = sessionId
                 )
             )
             alarmManager.setExactAndAllowWhileIdle(
@@ -1760,25 +1772,31 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun cancelSessionMonitoring() {
+    private fun cancelSessionMonitoring(sessionId: String? = getSharedPreferences(
+        flutterPrefsName, Context.MODE_PRIVATE
+    ).getString(sessionIdPrefKey, null)) {
         stopRemainingTimeOverlay()
         val alarmManager = getSystemService(AlarmManager::class.java) ?: return
+        if (sessionId.isNullOrBlank()) return
         alarmManager.cancel(
             buildSessionAlarmPendingIntent(
                 requestCode = sessionWarnOneMinuteRequestCode,
                 action = KioskSessionAlarmReceiver.ACTION_WARN_ONE_MINUTE
+                ,sessionId = sessionId
             )
         )
         alarmManager.cancel(
             buildSessionAlarmPendingIntent(
                 requestCode = sessionWarnTwentySecondsRequestCode,
                 action = KioskSessionAlarmReceiver.ACTION_WARN_TWENTY_SECONDS
+                ,sessionId = sessionId
             )
         )
         // Cancel the new 20-second launch intent
         alarmManager.cancel(
             buildReturnToLauncherPendingIntent(
                 requestCode = sessionWarnTwentySecondsRequestCode + 100,
+                sessionId = sessionId,
                 sessionExpired = false
             )
         )
@@ -1786,19 +1804,22 @@ class MainActivity : FlutterActivity() {
             buildSessionAlarmPendingIntent(
                 requestCode = sessionExpiredRequestCode,
                 action = KioskSessionAlarmReceiver.ACTION_SESSION_EXPIRED
+                ,sessionId = sessionId
             )
         )
-        alarmManager.cancel(buildSessionExpiredLaunchPendingIntent())
+        alarmManager.cancel(buildSessionExpiredLaunchPendingIntent(sessionId))
     }
 
     private fun buildSessionAlarmPendingIntent(
         requestCode: Int,
         action: String,
+        sessionId: String,
         title: String? = null,
         body: String? = null
     ): PendingIntent {
         val intent = Intent(this, KioskSessionAlarmReceiver::class.java).apply {
             this.action = action
+            putExtra(KioskSessionAlarmReceiver.EXTRA_SESSION_ID, sessionId)
             if (title != null) {
                 putExtra("title", title)
             }
@@ -1815,19 +1836,23 @@ class MainActivity : FlutterActivity() {
         )
     }
 
-    private fun buildSessionExpiredLaunchPendingIntent(): PendingIntent {
+    private fun buildSessionExpiredLaunchPendingIntent(sessionId: String): PendingIntent {
         return buildReturnToLauncherPendingIntent(
             requestCode = sessionExpiredLaunchRequestCode,
+            sessionId = sessionId,
             sessionExpired = true
         )
     }
 
     private fun buildReturnToLauncherPendingIntent(
         requestCode: Int,
+        sessionId: String,
         sessionExpired: Boolean = false,
         enforceCloseReturn: Boolean = false
     ): PendingIntent {
         val intent = Intent(this, MainActivity::class.java).apply {
+            action = "com.example.piso_stream.SESSION_RETURN.$sessionId.$requestCode"
+            putExtra(KioskSessionAlarmReceiver.EXTRA_SESSION_ID, sessionId)
             flags =
                 Intent.FLAG_ACTIVITY_NEW_TASK or
                     Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
