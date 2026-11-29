@@ -281,14 +281,41 @@ class StandaloneMqttService {
       launcherDeviceId: launcherDeviceId,
       launcherDeviceName: launcherDeviceName,
     );
-    final ownerId = (ownerStatus?['activeLauncherDeviceId'] ?? '').toString();
+    if (!_hasCompleteControllerStatus(ownerStatus)) {
+      print(
+        '[CoinWS] close status unavailable or incomplete launcherId=$launcherDeviceId status=$ownerStatus',
+      );
+      throw StateError(
+        'Coin controller status is unavailable or incomplete; close was not confirmed.',
+      );
+    }
+
+    final completeStatus = ownerStatus!;
+    final ownerId = completeStatus['activeLauncherDeviceId'] as String;
+    final statusAcceptorOpen = completeStatus['acceptorOpen'] as bool;
+    if (ownerId.isEmpty && !statusAcceptorOpen) {
+      print(
+        '[CoinWS] controller already closed; confirmed from status launcherId=$launcherDeviceId',
+      );
+      return;
+    }
+    if (ownerId.isEmpty) {
+      print(
+        '[CoinWS] controller status inconsistent: acceptor is open without an owner launcherId=$launcherDeviceId',
+      );
+      throw StateError(
+        'Coin controller status is inconsistent; session closure was not confirmed.',
+      );
+    }
     if (ownerId != launcherDeviceId) {
       print(
-        '[CoinWS] launcher ownership not verified before close requested=$launcherDeviceId owner=$ownerId',
+        '[CoinWS] another launcher owns controller requested=$launcherDeviceId owner=$ownerId acceptorOpen=$statusAcceptorOpen',
       );
       throw StateError('This launcher does not own the active coin session.');
     }
-    print('[CoinWS] launcher ownership verified launcherId=$launcherDeviceId');
+    print(
+      '[CoinWS] this launcher still owns controller launcherId=$launcherDeviceId acceptorOpen=$statusAcceptorOpen',
+    );
     print('[CoinWS] close command sent launcherId=$launcherDeviceId');
 
     final response = await _sendCommandAndWait(
@@ -301,6 +328,9 @@ class StandaloneMqttService {
       acceptedTypes: const <String>{'close_session_ack', 'ignored', 'error'},
     );
     if (response == null) {
+      print(
+        '[CoinWS] close acknowledgment timed out launcherId=$launcherDeviceId',
+      );
       throw TimeoutException(
         'Coin controller did not acknowledge session close.',
         _controllerTimeout,
@@ -674,6 +704,45 @@ class StandaloneMqttService {
         );
       }
     }
+
+    final statusResponse = await _getHttpControllerStatus();
+    final status = statusResponse.data;
+    if (statusResponse.statusCode != 200 ||
+        !_hasCompleteControllerStatus(status)) {
+      print(
+        '[CoinHTTP] close status unavailable or incomplete launcherId=$launcherDeviceId statusCode=${statusResponse.statusCode} status=$status',
+      );
+      throw StateError(
+        'Coin controller status is unavailable or incomplete; close was not confirmed.',
+      );
+    }
+
+    final statusOwnerId = status!['activeLauncherDeviceId'] as String;
+    final statusAcceptorOpen = status['acceptorOpen'] as bool;
+    if (statusOwnerId.isEmpty && !statusAcceptorOpen) {
+      print(
+        '[CoinHTTP] controller already closed; confirmed from status launcherId=$launcherDeviceId',
+      );
+      return;
+    }
+    if (statusOwnerId.isEmpty) {
+      print(
+        '[CoinHTTP] controller status inconsistent: acceptor is open without an owner launcherId=$launcherDeviceId',
+      );
+      throw StateError(
+        'Coin controller status is inconsistent; session closure was not confirmed.',
+      );
+    }
+    if (statusOwnerId != launcherDeviceId) {
+      print(
+        '[CoinHTTP] another launcher owns controller requested=$launcherDeviceId owner=$statusOwnerId acceptorOpen=$statusAcceptorOpen',
+      );
+      throw StateError('This launcher does not own the active coin session.');
+    }
+    print(
+      '[CoinHTTP] this launcher still owns controller launcherId=$launcherDeviceId acceptorOpen=$statusAcceptorOpen',
+    );
+
     print('[CoinHTTP] close command sent launcherId=$launcherDeviceId');
     final response =
         await _postHttpJson('/api/session/close', <String, dynamic>{
@@ -688,6 +757,11 @@ class StandaloneMqttService {
     print(
       '[CoinHTTP] close response status=${response.statusCode} type=$type launcherId=$closedOwnerId activeOwner=$activeOwnerId acceptorOpen=$acceptorOpen',
     );
+    if (response.statusCode == 0) {
+      print(
+        '[CoinHTTP] close acknowledgment timed out or unavailable launcherId=$launcherDeviceId',
+      );
+    }
     if (response.statusCode != 200 ||
         type != 'close_session_ack' ||
         closedOwnerId != launcherDeviceId ||
@@ -698,6 +772,43 @@ class StandaloneMqttService {
             .toString(),
       );
     }
+    print('[CoinHTTP] close acknowledgment received launcherId=$closedOwnerId');
+  }
+
+  Future<_HttpControllerResponse> _getHttpControllerStatus() async {
+    final host = _resolvedHost ?? _connectedHost;
+    if (host == null || host.isEmpty) {
+      return const _HttpControllerResponse(statusCode: 0, data: null);
+    }
+    try {
+      final response = await http
+          .get(
+            _httpUri(host, '/api/status', port: _connectedPort),
+            headers: const <String, String>{
+              HttpHeaders.connectionHeader: 'close',
+            },
+          )
+          .timeout(_httpTimeout);
+      final data = _decodeHttpResponse(response);
+      if (response.statusCode == 200 && data != null) {
+        _latestControllerStatus = data;
+      }
+      return _HttpControllerResponse(
+        statusCode: response.statusCode,
+        data: data,
+      );
+    } catch (error) {
+      _httpConnected = false;
+      print('[CoinHTTP] controller status request failed: $error');
+      return const _HttpControllerResponse(statusCode: 0, data: null);
+    }
+  }
+
+  bool _hasCompleteControllerStatus(Map<String, dynamic>? status) {
+    return status != null &&
+        status['type'] == 'controller_status' &&
+        status['activeLauncherDeviceId'] is String &&
+        status['acceptorOpen'] is bool;
   }
 
   Future<Map<String, dynamic>?> _sendHttpHeartbeat({
