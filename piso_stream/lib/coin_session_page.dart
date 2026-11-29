@@ -67,6 +67,7 @@ class _CoinSessionPageState extends State<CoinSessionPage>
   bool _isCancelling = false;
   bool _isStartingPlaying = false;
   Future<void>? _startPlayingFuture;
+  String? _shutdownError;
   bool _isInitializingKiosk = true;
   bool _socketConnected = false;
   String _diagnosticMessage = 'Preparing session request...';
@@ -622,6 +623,7 @@ class _CoinSessionPageState extends State<CoinSessionPage>
       return _startPlayingFuture ?? Future<void>.value();
     }
     _isStartingPlaying = true;
+    _shutdownError = null;
     debugPrint(
       '[PisoSession] Start Playing initiated sessionId=$_activeSessionId',
     );
@@ -662,8 +664,18 @@ class _CoinSessionPageState extends State<CoinSessionPage>
       );
     } catch (error) {
       debugPrint(
-        '[PisoSession] Session shutdown failed before navigation: $error',
+        '[PisoSession] Controller could not confirm session closure: $error',
       );
+      if (mounted) {
+        setState(() {
+          _shutdownError =
+              'The coin controller could not confirm that the session closed. '
+              'Check the controller connection and retry.';
+          _isStartingPlaying = false;
+          _startPlayingFuture = null;
+        });
+      }
+      return;
     }
 
     try {
@@ -839,37 +851,63 @@ class _CoinSessionPageState extends State<CoinSessionPage>
                       padding: const EdgeInsets.only(bottom: 8),
                       child: SizedBox(
                         width: double.infinity,
-                        child: ElevatedButton(
-                          onPressed: _isStartingPlaying || _isInitializingKiosk
-                              ? null
-                              : _startPlaying,
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: Colors.tealAccent.shade400,
-                            foregroundColor: Colors.black,
-                            padding: const EdgeInsets.symmetric(vertical: 13),
-                          ),
-                          child: _isStartingPlaying
-                              ? const Row(
-                                  mainAxisAlignment: MainAxisAlignment.center,
-                                  children: [
-                                    SizedBox(
-                                      width: 18,
-                                      height: 18,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2,
-                                      ),
-                                    ),
-                                    SizedBox(width: 10),
-                                    Text('Closing coin session...'),
-                                  ],
-                                )
-                              : const Text(
-                                  'Start Playing',
-                                  style: TextStyle(
-                                    fontSize: 16,
-                                    fontWeight: FontWeight.w800,
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (_shutdownError != null) ...[
+                              Padding(
+                                padding: const EdgeInsets.only(bottom: 8),
+                                child: Text(
+                                  _shutdownError!,
+                                  textAlign: TextAlign.center,
+                                  style: const TextStyle(
+                                    color: Colors.redAccent,
+                                    fontWeight: FontWeight.w600,
                                   ),
                                 ),
+                              ),
+                            ],
+                            SizedBox(
+                              width: double.infinity,
+                              child: ElevatedButton(
+                                onPressed:
+                                    _isStartingPlaying || _isInitializingKiosk
+                                    ? null
+                                    : _startPlaying,
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: Colors.tealAccent.shade400,
+                                  foregroundColor: Colors.black,
+                                  padding:
+                                      const EdgeInsets.symmetric(vertical: 13),
+                                ),
+                                child: _isStartingPlaying
+                                    ? const Row(
+                                        mainAxisAlignment:
+                                            MainAxisAlignment.center,
+                                        children: [
+                                          SizedBox(
+                                            width: 18,
+                                            height: 18,
+                                            child: CircularProgressIndicator(
+                                              strokeWidth: 2,
+                                            ),
+                                          ),
+                                          SizedBox(width: 10),
+                                          Text('Closing coin session...'),
+                                        ],
+                                      )
+                                    : Text(
+                                        _shutdownError == null
+                                            ? 'Start Playing'
+                                            : 'Retry Close and Continue',
+                                        style: const TextStyle(
+                                          fontSize: 16,
+                                          fontWeight: FontWeight.w800,
+                                        ),
+                                      ),
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                     ),

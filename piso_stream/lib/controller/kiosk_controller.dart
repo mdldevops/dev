@@ -367,7 +367,20 @@ class KioskController {
     );
   }
 
-  Future<void> endSession() => _endSessionFuture ??= _endSession();
+  Future<void> endSession() {
+    final currentAttempt = _endSessionFuture;
+    if (currentAttempt != null) return currentAttempt;
+
+    late final Future<void> attempt;
+    attempt = _endSession().catchError((Object error, StackTrace stackTrace) {
+      if (identical(_endSessionFuture, attempt)) {
+        _endSessionFuture = null;
+      }
+      Error.throwWithStackTrace(error, stackTrace);
+    });
+    _endSessionFuture = attempt;
+    return attempt;
+  }
 
   Future<void> prepareForEndSession() {
     _beginEndSession();
@@ -445,17 +458,14 @@ class KioskController {
   }
 
   void dispose() {
+    _beginEndSession();
+    unawaited(_standaloneCoinSubscription?.cancel());
+    _standaloneCoinSubscription = null;
     if (_isStandaloneMode) {
-      unawaited(
-        endSession().catchError((Object error) {
-          print('[KIOSK] Dispose session shutdown failed: $error');
-        }),
-      );
-      return;
+      unawaited(SessionService.instance.stopControllerHeartbeat());
     }
-
-    _stopServerListeners();
     initialized = false;
+    isActive = false;
   }
 
   void _startStandaloneHeartbeat() {
