@@ -24,6 +24,7 @@ class AppSettings {
   static const String currentCustomerKey = 'current_customer_username';
   static const String currentCustomerRoleKey = 'current_customer_role';
   static const String sessionExpiresAtKey = 'session_expires_at';
+  static const String sessionIdKey = 'session_id';
   static const String returnToMenuOnHomeKey = 'return_to_menu_on_home';
   static const String returnToMenuSessionExpiresAtKey =
       'return_to_menu_session_expires_at';

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'package:uuid/uuid.dart';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -60,6 +61,7 @@ class _MenuPageState extends State<MenuPage> {
   String? _deviceId;
   int? _chargerRelayPin;
   DateTime? _sessionExpiresAt;
+  String? _sessionId;
   bool _sentOneMinuteWarning = false;
   bool _sentTwentySecondWarning = false;
   bool _sessionExpiredHandled = false;
@@ -97,6 +99,9 @@ class _MenuPageState extends State<MenuPage> {
     _sessionExpiresAt = widget.isOpenTime
         ? null
         : DateTime.now().add(_remainingTime);
+    if (!widget.isOpenTime) {
+      _sessionId = const Uuid().v4();
+    }
     _sentOneMinuteWarning =
         _remainingTime.inSeconds < _firstSessionWarningSeconds;
     _sentTwentySecondWarning =
@@ -153,11 +158,14 @@ class _MenuPageState extends State<MenuPage> {
       prefs.getString(AppSettings.chargerRelayPinKey) ?? '26',
     );
     _restoreSessionExpiryFromPrefs(prefs);
+    _sessionId ??= prefs.getString(AppSettings.sessionIdKey);
+    _sessionId ??= const Uuid().v4();
     if (!widget.isOpenTime && _sessionExpiresAt != null) {
       await prefs.setInt(
         AppSettings.sessionExpiresAtKey,
         _sessionExpiresAt!.millisecondsSinceEpoch,
       );
+      await prefs.setString(AppSettings.sessionIdKey, _sessionId!);
     }
     if (!_isStandaloneMode) {
       _deviceId = await DeviceIdentityService.getOrCreateDeviceId();
@@ -330,11 +338,20 @@ class _MenuPageState extends State<MenuPage> {
       const Duration(seconds: _firstSessionWarningSeconds),
     );
     final warnTwentySecondsAt = expiresAt.subtract(
-      const Duration(seconds: _secondSessionWarningSeconds),
+      const Duration(seconds: 20),
     );
+    final prefs = await SharedPreferences.getInstance();
+    final sessionId = _sessionId ?? const Uuid().v4();
+    _sessionId = sessionId;
+    await prefs.setInt(
+      AppSettings.sessionExpiresAtKey,
+      expiresAt.millisecondsSinceEpoch,
+    );
+    await prefs.setString(AppSettings.sessionIdKey, sessionId);
 
     try {
       await _channel.invokeMethod<void>('scheduleSessionMonitoring', {
+        'sessionId': sessionId,
         'expiresAtMs': expiresAt.millisecondsSinceEpoch,
         'warnOneMinuteAtMs': warnOneMinuteAt.isAfter(now)
             ? warnOneMinuteAt.millisecondsSinceEpoch
@@ -434,6 +451,7 @@ class _MenuPageState extends State<MenuPage> {
     }
 
     final storedExpiryMillis = prefs.getInt(AppSettings.sessionExpiresAtKey);
+    _sessionId ??= prefs.getString(AppSettings.sessionIdKey);
     final storedExpiry = storedExpiryMillis == null
         ? null
         : DateTime.fromMillisecondsSinceEpoch(storedExpiryMillis);
