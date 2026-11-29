@@ -65,6 +65,8 @@ class _CoinSessionPageState extends State<CoinSessionPage>
   Timer? _timer;
   bool _isClosing = false;
   bool _isCancelling = false;
+  bool _isStartingPlaying = false;
+  Future<void>? _startPlayingFuture;
   bool _isInitializingKiosk = true;
   bool _socketConnected = false;
   String _diagnosticMessage = 'Preparing session request...';
@@ -615,33 +617,79 @@ class _CoinSessionPageState extends State<CoinSessionPage>
     return Color.lerp(Colors.redAccent, Colors.orangeAccent, progress * 2)!;
   }
 
-  Future<void> _startPlaying() async {
-    await _audioService.stopAudio();
+  Future<void> _startPlaying() {
+    if (_isStartingPlaying || _isClosing || _isInitializingKiosk) {
+      return _startPlayingFuture ?? Future<void>.value();
+    }
+    _isStartingPlaying = true;
+    debugPrint(
+      '[PisoSession] Start Playing initiated sessionId=$_activeSessionId',
+    );
+    if (mounted) setState(() {});
+    final operation = _performStartPlaying();
+    _startPlayingFuture = operation;
+    return operation;
+  }
 
-    if (widget.currentCustomerUsername != null &&
-        widget.currentCustomerRole != 'admin') {
-      await CustomerAccountService.saveSession(
-        username: widget.currentCustomerUsername!,
-        remainingSeconds: _selectedTime.inSeconds,
+  Future<void> _performStartPlaying() async {
+    final drainedCoinEvents = kiosk.prepareForEndSession();
+    try {
+      await _audioService.stopAudio();
+    } catch (error) {
+      debugPrint(
+        '[PisoSession] Audio stop during Start Playing failed: $error',
       );
-      await CustomerAccountService.clearIdleDeadline();
+    }
+    try {
+      await drainedCoinEvents;
+    } catch (error) {
+      debugPrint(
+        '[PisoSession] Coin event drain failed before Start Playing: $error',
+      );
+    }
+    try {
+      await _sessionUpdateQueue;
+    } catch (error) {
+      debugPrint(
+        '[PisoSession] Pending time update failed before Start Playing: $error',
+      );
     }
 
-    if (!_isStandaloneMode) {
+    try {
+      await kiosk.endSession();
+      debugPrint(
+        '[PisoSession] Session shutdown completed before Start Playing',
+      );
+    } catch (error) {
+      debugPrint(
+        '[PisoSession] Session shutdown failed before navigation: $error',
+      );
+    }
+
+    try {
+      await _sessionUpdateQueue;
+    } catch (error) {
+      debugPrint(
+        '[PisoSession] Final time update failed before Start Playing: $error',
+      );
+    }
+    if (widget.currentCustomerUsername != null &&
+        widget.currentCustomerRole != 'admin') {
       try {
-        await ApiService.endSession(
-          kiosk.deviceId,
-          deviceName: widget.deviceName,
+        await CustomerAccountService.saveSession(
+          username: widget.currentCustomerUsername!,
+          remainingSeconds: _selectedTime.inSeconds,
         );
+        await CustomerAccountService.clearIdleDeadline();
       } catch (error) {
-        debugPrint('Confirm session during Start Playing failed: $error');
+        debugPrint(
+          '[PisoSession] Failed to persist customer time before Start Playing: $error',
+        );
       }
     }
 
     await _disposeKiosk(releaseSession: false);
-
     if (!mounted) return;
-
     await _goToMenuPage();
   }
 
@@ -792,19 +840,36 @@ class _CoinSessionPageState extends State<CoinSessionPage>
                       child: SizedBox(
                         width: double.infinity,
                         child: ElevatedButton(
-                          onPressed: _startPlaying,
+                          onPressed: _isStartingPlaying || _isInitializingKiosk
+                              ? null
+                              : _startPlaying,
                           style: ElevatedButton.styleFrom(
                             backgroundColor: Colors.tealAccent.shade400,
                             foregroundColor: Colors.black,
                             padding: const EdgeInsets.symmetric(vertical: 13),
                           ),
-                          child: const Text(
-                            'Start Playing',
-                            style: TextStyle(
-                              fontSize: 16,
-                              fontWeight: FontWeight.w800,
-                            ),
-                          ),
+                          child: _isStartingPlaying
+                              ? const Row(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    SizedBox(
+                                      width: 18,
+                                      height: 18,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                      ),
+                                    ),
+                                    SizedBox(width: 10),
+                                    Text('Closing coin session...'),
+                                  ],
+                                )
+                              : const Text(
+                                  'Start Playing',
+                                  style: TextStyle(
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
                         ),
                       ),
                     ),

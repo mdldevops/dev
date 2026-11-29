@@ -826,7 +826,8 @@ void writeJsonResponse(
 String statusPayload(
     const char* type = "controller_status",
     const String& message =
-        "Coin controller status ready."
+        "Coin controller status ready.",
+    const String& closedLauncherDeviceId = ""
 ) {
 
     JsonDocument doc;
@@ -854,6 +855,11 @@ String statusPayload(
 
     doc["activeLauncherDeviceName"] =
         activeLauncherDeviceName;
+
+    if (closedLauncherDeviceId.length() > 0) {
+        doc["closedLauncherDeviceId"] =
+            closedLauncherDeviceId;
+    }
 
     JsonObject network =
         doc["network"].to<JsonObject>();
@@ -1329,7 +1335,8 @@ void handleCloseSession(
             200,
             statusPayload(
                 "close_session_ack",
-                "Coin controller session closed."
+                "Coin controller session closed.",
+                launcherId
             )
         );
 

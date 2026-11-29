@@ -16,6 +16,8 @@ class KioskController {
 
   late SocketService socket;
   StreamSubscription<dynamic>? _standaloneCoinSubscription;
+  Future<void> _standaloneCoinEventQueue = Future<void>.value();
+  Future<void>? _endSessionFuture;
 
   int total = 0;
   int minutes = 0;
@@ -24,6 +26,9 @@ class KioskController {
   bool isActive = false;
   bool isConnected = false;
   bool _isStandaloneMode = false;
+  bool _isEndingSession = false;
+  bool _acceptStandaloneCoinEvents = true;
+  bool _serverListenersAttached = false;
   bool _backgroundServicesEnabled = true;
   Timer? _sessionStatePoller;
   bool _isSyncingSessionState = false;
@@ -74,7 +79,7 @@ class KioskController {
   }
 
   Future<void> _syncSessionState() async {
-    if (_isSyncingSessionState) {
+    if (_isSyncingSessionState || _isEndingSession) {
       return;
     }
 
@@ -82,7 +87,7 @@ class KioskController {
     final result = await ApiService.getSessionState(deviceId);
     _isSyncingSessionState = false;
 
-    if (result == null) {
+    if (_isEndingSession || result == null) {
       return;
     }
 
@@ -119,6 +124,7 @@ class KioskController {
     socket = SocketService(url: ApiService.socketUrl, deviceId: deviceId);
 
     _handleEvent = (data) {
+      if (_isEndingSession) return;
       final event = data['event'];
 
       switch (event) {
@@ -185,6 +191,7 @@ class KioskController {
     socket.addConnectedListener(_handleConnected);
     socket.addDisconnectedListener(_handleDisconnect);
     socket.addErrorListener(_handleSocketError);
+    _serverListenersAttached = true;
 
     var socketReady = false;
     try {
@@ -215,7 +222,10 @@ class KioskController {
         );
       }
     } else {
-      final result = await ApiService.startSessionWithRetry(deviceId, deviceName);
+      final result = await ApiService.startSessionWithRetry(
+        deviceId,
+        deviceName,
+      );
 
       if (result == null) {
         print("Failed to start session");
@@ -238,8 +248,8 @@ class KioskController {
         }
       } else {
         isActive = false;
-        final message =
-            (result['message'] ?? 'Unable to start coin session.').toString();
+        final message = (result['message'] ?? 'Unable to start coin session.')
+            .toString();
         print(message);
         if (onError != null) {
           onError!(message);
@@ -257,51 +267,17 @@ class KioskController {
 
     final controller = ControllerCommunicationService.instance;
     _standaloneCoinSubscription?.cancel();
-    _standaloneCoinSubscription = controller.coinEvents.listen((event) async {
-      if (event.activeLauncherDeviceId != deviceId) {
-        return;
-      }
-
-      if (_lastStandaloneCoinEventId == event.eventId) {
-        await controller.acknowledgeCoinCredit(
-          launcherDeviceId: deviceId,
-          launcherDeviceName: deviceName,
-          eventId: event.eventId,
-        );
-        return;
-      }
-      _lastStandaloneCoinEventId = event.eventId;
-
-      final addedMinutes = await LocalDbService.instance.convertAmountToMinutes(
-        event.amount,
-      );
-      total += event.amount;
-      minutes += addedMinutes;
-
-      await LocalDbService.instance.recordStandaloneSale(
-        amount: event.amount,
-        minutesAdded: addedMinutes,
-      );
-
-      if (onUpdate != null && addedMinutes > 0) {
-        onUpdate!(total, addedMinutes);
-      }
-
-      await controller.acknowledgeCoinCredit(
-        launcherDeviceId: deviceId,
-        launcherDeviceName: deviceName,
-        eventId: event.eventId,
-      );
-    });
+    _acceptStandaloneCoinEvents = true;
+    _standaloneCoinSubscription = controller.coinEvents.listen(
+      _queueStandaloneCoinEvent,
+    );
 
     final connected = await controller.connect();
     if (!connected) {
       isConnected = false;
       initialized = false;
       if (onError != null) {
-        onError!(
-          'Unable to connect to the standalone coin controller.',
-        );
+        onError!('Unable to connect to the standalone coin controller.');
       }
       return;
     }
@@ -349,55 +325,136 @@ class KioskController {
     }
   }
 
-  Future<void> endSession() async {
-    if (_isStandaloneMode) {
-      await SessionService.instance.stopControllerHeartbeat();
-      await ControllerCommunicationService.instance.closeSession(
+  void _queueStandaloneCoinEvent(MqttCoinEvent event) {
+    if (!_acceptStandaloneCoinEvents || _isEndingSession) return;
+    final next = _standaloneCoinEventQueue.then(
+      (_) => _processStandaloneCoinEvent(event),
+    );
+    _standaloneCoinEventQueue = next.catchError((Object error) {
+      print('[KIOSK] Coin event processing failed before close: $error');
+    });
+  }
+
+  Future<void> _processStandaloneCoinEvent(MqttCoinEvent event) async {
+    if (event.activeLauncherDeviceId != deviceId) return;
+    final controller = ControllerCommunicationService.instance;
+    if (_lastStandaloneCoinEventId == event.eventId) {
+      await controller.acknowledgeCoinCredit(
         launcherDeviceId: deviceId,
         launcherDeviceName: deviceName,
+        eventId: event.eventId,
       );
-      await _standaloneCoinSubscription?.cancel();
-      _standaloneCoinSubscription = null;
-      initialized = false;
-      isActive = false;
-      isConnected = false;
+      return;
+    }
+    _lastStandaloneCoinEventId = event.eventId;
+
+    final addedMinutes = await LocalDbService.instance.convertAmountToMinutes(
+      event.amount,
+    );
+    total += event.amount;
+    minutes += addedMinutes;
+    await LocalDbService.instance.recordStandaloneSale(
+      amount: event.amount,
+      minutesAdded: addedMinutes,
+    );
+    if (onUpdate != null && addedMinutes > 0) {
+      onUpdate!(total, addedMinutes);
+    }
+    await controller.acknowledgeCoinCredit(
+      launcherDeviceId: deviceId,
+      launcherDeviceName: deviceName,
+      eventId: event.eventId,
+    );
+  }
+
+  Future<void> endSession() => _endSessionFuture ??= _endSession();
+
+  Future<void> prepareForEndSession() {
+    _beginEndSession();
+    return _standaloneCoinEventQueue;
+  }
+
+  void _beginEndSession() {
+    _isEndingSession = true;
+    _acceptStandaloneCoinEvents = false;
+    _sessionStatePoller?.cancel();
+    _sessionStatePoller = null;
+    if (!_isStandaloneMode) {
+      _stopServerListeners();
+    }
+  }
+
+  Future<void> _endSession() async {
+    _beginEndSession();
+    if (_isStandaloneMode) {
+      await SessionService.instance.stopControllerHeartbeat();
+      try {
+        await _standaloneCoinEventQueue;
+        print('[KIOSK] Controller close command starting launcherId=$deviceId');
+        await ControllerCommunicationService.instance.closeSession(
+          launcherDeviceId: deviceId,
+          launcherDeviceName: deviceName,
+        );
+        print(
+          '[KIOSK] Controller session shutdown confirmed launcherId=$deviceId',
+        );
+      } finally {
+        await _standaloneCoinSubscription?.cancel();
+        _standaloneCoinSubscription = null;
+        print('[KIOSK] Coin event subscription stopped launcherId=$deviceId');
+        initialized = false;
+        isActive = false;
+        // The controller connection is intentionally kept for the next session.
+      }
       return;
     }
 
-    if (isActive) {
-      await ApiService.endSession(deviceId, deviceName: deviceName);
+    try {
+      final ended = await ApiService.endSession(
+        deviceId,
+        deviceName: deviceName,
+      ).timeout(const Duration(seconds: 10));
+      if (!ended) {
+        throw StateError('Server did not confirm the session end.');
+      }
+      print('[KIOSK] Server session shutdown confirmed deviceId=$deviceId');
+    } on TimeoutException {
+      print('[KIOSK] Server session shutdown timed out deviceId=$deviceId');
+      rethrow;
+    } catch (error) {
+      print(
+        '[KIOSK] Server session shutdown failed deviceId=$deviceId: $error',
+      );
+      rethrow;
+    } finally {
+      initialized = false;
+      isActive = false;
     }
+  }
 
+  void _stopServerListeners() {
     _sessionStatePoller?.cancel();
-    socket.removeEventListener(_handleEvent);
-    socket.removeConnectedListener(_handleConnected);
-    socket.removeDisconnectedListener(_handleDisconnect);
-    socket.removeErrorListener(_handleSocketError);
-    initialized = false;
+    _sessionStatePoller = null;
+    if (_serverListenersAttached) {
+      socket.removeEventListener(_handleEvent);
+      socket.removeConnectedListener(_handleConnected);
+      socket.removeDisconnectedListener(_handleDisconnect);
+      socket.removeErrorListener(_handleSocketError);
+      _serverListenersAttached = false;
+    }
   }
 
   void dispose() {
     if (_isStandaloneMode) {
-      unawaited(SessionService.instance.stopControllerHeartbeat());
       unawaited(
-        ControllerCommunicationService.instance.closeSession(
-          launcherDeviceId: deviceId,
-          launcherDeviceName: deviceName,
-        ),
+        endSession().catchError((Object error) {
+          print('[KIOSK] Dispose session shutdown failed: $error');
+        }),
       );
-      _standaloneCoinSubscription?.cancel();
-      _standaloneCoinSubscription = null;
-      initialized = false;
-      isActive = false;
-      isConnected = false;
       return;
     }
 
-    _sessionStatePoller?.cancel();
-    socket.removeEventListener(_handleEvent);
-    socket.removeConnectedListener(_handleConnected);
-    socket.removeDisconnectedListener(_handleDisconnect);
-    socket.removeErrorListener(_handleSocketError);
+    _stopServerListeners();
     initialized = false;
   }
 

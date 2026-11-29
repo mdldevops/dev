@@ -1,6 +1,8 @@
 import 'controller_endpoint.dart';
 import 'standalone_mqtt_service.dart';
 
+export 'standalone_mqtt_service.dart' show MqttCoinEvent;
+
 class ControllerCommunicationService {
   ControllerCommunicationService._();
 
@@ -47,7 +49,8 @@ class ControllerCommunicationService {
   Future<bool> checkConnection() async {
     await applySettings();
     final endpoint =
-        _activeEndpoint ?? (await ControllerEndpointConfig.load()).activeEndpoint;
+        _activeEndpoint ??
+        (await ControllerEndpointConfig.load()).activeEndpoint;
     return StandaloneMqttService.instance.connectByEndpoint(endpoint);
   }
 

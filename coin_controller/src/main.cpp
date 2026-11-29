@@ -479,7 +479,8 @@ void setAcceptorOutput(bool enabled) {
 String buildStatusPayload(
   const char* type,
   const String& message,
-  int allowed = -1
+  int allowed = -1,
+  const String& closedLauncherDeviceId = ""
 ) {
   JsonDocument doc;
   doc["type"] = type;
@@ -492,6 +493,9 @@ String buildStatusPayload(
   doc["acceptorOpenPending"] = acceptorOpenPending;
   doc["activeLauncherDeviceId"] = activeLauncherDeviceId;
   doc["activeLauncherDeviceName"] = activeLauncherDeviceName;
+  if (closedLauncherDeviceId.length() > 0) {
+    doc["closedLauncherDeviceId"] = closedLauncherDeviceId;
+  }
   doc["ip"] = WiFi.localIP().toString();
   doc["hostname"] = controllerHostname;
   doc["mdnsHostname"] = mdnsHostname();
@@ -553,9 +557,15 @@ void broadcastStatusEvent(
   const char* type,
   const String& message,
   bool broadcastSnapshot = true,
-  int allowed = -1
+  int allowed = -1,
+  const String& closedLauncherDeviceId = ""
 ) {
-  const String payload = buildStatusPayload(type, message, allowed);
+  const String payload = buildStatusPayload(
+    type,
+    message,
+    allowed,
+    closedLauncherDeviceId
+  );
   broadcastText(payload);
   Serial.println("[CoinController WS] Broadcast status event: " + payload);
   if (broadcastSnapshot) {
@@ -647,7 +657,13 @@ void closeCurrentSession(const String& message) {
   pendingCoinEventId = "";
   pendingCoinPublishedAt = 0;
 
-  broadcastStatusEvent("close_session_ack", message);
+  broadcastStatusEvent(
+    "close_session_ack",
+    message,
+    true,
+    -1,
+    closedLauncherId
+  );
 }
 
 String nextCoinEventId() {

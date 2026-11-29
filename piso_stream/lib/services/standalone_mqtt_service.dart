@@ -271,16 +271,59 @@ class StandaloneMqttService {
     if (!isConnected) {
       final connected = await connectBySavedHost();
       if (!connected) {
-        return;
+        throw StateError(
+          'Coin controller is not connected; close was not sent.',
+        );
       }
     }
 
-    await _sendCommand(<String, dynamic>{
-      'type': 'close_session',
-      'launcher_device_id': launcherDeviceId,
-      'launcher_device_name': launcherDeviceName,
-      'timestamp': DateTime.now().millisecondsSinceEpoch,
-    });
+    final ownerStatus = await ping(
+      launcherDeviceId: launcherDeviceId,
+      launcherDeviceName: launcherDeviceName,
+    );
+    final ownerId = (ownerStatus?['activeLauncherDeviceId'] ?? '').toString();
+    if (ownerId != launcherDeviceId) {
+      print(
+        '[CoinWS] launcher ownership not verified before close requested=$launcherDeviceId owner=$ownerId',
+      );
+      throw StateError('This launcher does not own the active coin session.');
+    }
+    print('[CoinWS] launcher ownership verified launcherId=$launcherDeviceId');
+    print('[CoinWS] close command sent launcherId=$launcherDeviceId');
+
+    final response = await _sendCommandAndWait(
+      <String, dynamic>{
+        'type': 'close_session',
+        'launcher_device_id': launcherDeviceId,
+        'launcher_device_name': launcherDeviceName,
+        'timestamp': DateTime.now().millisecondsSinceEpoch,
+      },
+      acceptedTypes: const <String>{'close_session_ack', 'ignored', 'error'},
+    );
+    if (response == null) {
+      throw TimeoutException(
+        'Coin controller did not acknowledge session close.',
+        _controllerTimeout,
+      );
+    }
+
+    final type = (response['type'] ?? '').toString();
+    final closedOwnerId = (response['closedLauncherDeviceId'] ?? '').toString();
+    final activeOwnerId = (response['activeLauncherDeviceId'] ?? '').toString();
+    final acceptorOpen = response['acceptorOpen'] == true;
+    print(
+      '[CoinWS] close acknowledgment received type=$type launcherId=$closedOwnerId activeOwner=$activeOwnerId acceptorOpen=$acceptorOpen',
+    );
+    if (type != 'close_session_ack' ||
+        closedOwnerId != launcherDeviceId ||
+        activeOwnerId.isNotEmpty ||
+        acceptorOpen) {
+      throw StateError(
+        (response['message'] ??
+                'Coin controller did not confirm this launcher close.')
+            .toString(),
+      );
+    }
   }
 
   Future<void> acknowledgeCoinCredit({
@@ -626,13 +669,35 @@ class StandaloneMqttService {
     if (!_httpConnected) {
       final connected = await connectBySavedHost();
       if (!connected) {
-        return;
+        throw StateError(
+          'Coin controller is not connected; close was not sent.',
+        );
       }
     }
-    await _postHttpJson('/api/session/close', <String, dynamic>{
-      'launcher_device_id': launcherDeviceId,
-      'launcher_device_name': launcherDeviceName,
-    });
+    print('[CoinHTTP] close command sent launcherId=$launcherDeviceId');
+    final response =
+        await _postHttpJson('/api/session/close', <String, dynamic>{
+          'launcher_device_id': launcherDeviceId,
+          'launcher_device_name': launcherDeviceName,
+        });
+    final data = response.data;
+    final type = (data?['type'] ?? '').toString();
+    final closedOwnerId = (data?['closedLauncherDeviceId'] ?? '').toString();
+    final activeOwnerId = (data?['activeLauncherDeviceId'] ?? '').toString();
+    final acceptorOpen = data?['acceptorOpen'] == true;
+    print(
+      '[CoinHTTP] close response status=${response.statusCode} type=$type launcherId=$closedOwnerId activeOwner=$activeOwnerId acceptorOpen=$acceptorOpen',
+    );
+    if (response.statusCode != 200 ||
+        type != 'close_session_ack' ||
+        closedOwnerId != launcherDeviceId ||
+        activeOwnerId.isNotEmpty ||
+        acceptorOpen) {
+      throw StateError(
+        (data?['message'] ?? _httpErrorMessage(response.statusCode, data))
+            .toString(),
+      );
+    }
   }
 
   Future<Map<String, dynamic>?> _sendHttpHeartbeat({
